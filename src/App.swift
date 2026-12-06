@@ -1,4 +1,10 @@
-// iPhone文件发送器 v2.3.3 — SwiftUI, macOS 12+, Swift 5 mode
+// iPhone文件发送器 v2.3.4 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.4 修复“手机文件”区看着像死功能：①浏览的前提失败只写进默认隐藏的
+// 日志，点刷新后卡片里什么都不变，现改为卡片内直接显示红字/灰字状态；
+// ②浏览依赖步骤 2 手动“扫描 App”/“读取容器”，用户不做就永远没法浏览，
+// 现改为切浏览范围或点刷新时自动跑缺失的前置步骤；③readLCContainers()
+// 不再走 afcclient + shell（慢、Wi-Fi 下常超时、就是用户说的“读取不到”），
+// 改走自带 afcls/afcget helper（Process 参数数组，无 shell），与浏览同路。
 // v2.3.3 手机文件浏览/提取/删除：新增 afcls（列目录）/ afcget（提取到 Mac）/
 // afcrm（三目标版）三个 C helper，全部走 Process 参数数组（无 shell），
 // 中文文件名不经过 shell 不会乱码；App 里新增“手机文件”区：刷新列出当前
@@ -229,6 +235,14 @@ final class SenderModel: ObservableObject {
     @Published var browsedOnce = false
     @Published var extractingFile: String? = nil
     @Published var deletingFile: String? = nil
+    // v2.3.4：卡片内直接显示的状态（日志默认隐藏，前置失败只写日志等于没说）
+    @Published var browseStatus: String? = nil
+    @Published var browseStatusIsError = false
+    func setBrowseStatus(_ text: String?, isError: Bool = false) {
+        browseStatus = text
+        browseStatusIsError = isError
+        if let t = text { log(t, kind: isError ? .error : .info) }
+    }
     // 浏览范围独立于步骤 2 的发送目标：可切到任意已共享 App
     @Published var browseScope: BrowseScope = .media
     @Published var browseAppID: String? = nil
@@ -288,7 +302,7 @@ final class SenderModel: ObservableObject {
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
     init() {
-        log("iPhone文件发送器 v2.3.3 已启动", kind: .info)
+        log("iPhone文件发送器 v2.3.4 已启动", kind: .info)
         log("请连接 iPhone（USB 或同一 Wi-Fi）并解锁、信任此电脑", kind: .info)
     }
 
@@ -396,9 +410,12 @@ final class SenderModel: ObservableObject {
     }
 
     // MARK: 扫描 App
-    func scanApps() {
+    /// completion 在主线程调用，无论成功失败（供浏览区自动补前置步骤时串联）。
+    func scanApps(completion: (() -> Void)? = nil) {
         guard let udid = selectedUDID else {
-            log("请先选择 iPhone", kind: .error); return
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            completion?()
+            return
         }
         guard !scanningApps else { return }
         scanningApps = true
@@ -423,6 +440,8 @@ final class SenderModel: ObservableObject {
                 self.scannedOnce = true
                 if code != 0 {
                     self.log("枚举已安装 App 失败（退出码 \(code)）", kind: .error)
+                    self.setBrowseStatus("扫描 App 失败（退出码 \(code)），请确认手机亮屏、已解锁，再点刷新重试", isError: true)
+                    completion?()
                     return
                 }
                 self.sharedApps = sharing
@@ -438,6 +457,7 @@ final class SenderModel: ObservableObject {
                 if self.lcHostID == nil || !self.lcHosts.contains(where: { $0.bundleID == self.lcHostID }) {
                     self.lcHostID = self.lcHosts.first?.bundleID
                 }
+                completion?()
             }
         }
     }
@@ -504,63 +524,149 @@ final class SenderModel: ObservableObject {
         return code == 0 && FileManager.default.fileExists(atPath: local)
     }
 
-    func readLCContainers() {
-        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
-        guard let hostID = lcHostID else { log("请先识别或填写 LiveContainer 宿主 Bundle ID", kind: .error); return }
+    /// LiveContainer 客体容器（v2.3.4：改走自带 afcls/afcget helper，不再用
+    /// afcclient + shell。afcclient 每客体要 2 次连接，USB 下每次几秒、Wi-Fi
+    /// 下 35~45 秒/次还常超时，就是用户说的“读取不到”。）
+    /// completion 在主线程调用，无论成功失败。
+    func readLCContainers(then completion: (() -> Void)? = nil) {
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            completion?()
+            return
+        }
+        guard let hostID = lcHostID else {
+            setBrowseStatus("还没找到 LiveContainer 宿主：请先在步骤 2 扫描 App，宿主出现后再点刷新", isError: true)
+            completion?()
+            return
+        }
         guard !readingLC else { return }
         readingLC = true
-        log("正在读取 LiveContainer 客体容器…")
-        if useNetwork { log("Wi-Fi 下读取容器较慢（每次连接约半分钟），请保持手机亮屏、不要锁屏", kind: .info) }
+        setBrowseStatus("正在读取 LiveContainer 客体容器…", isError: false)
+        if useNetwork { log("Wi-Fi 下读取容器较慢，请保持手机亮屏、不要锁屏", kind: .info) }
         DispatchQueue.global(qos: .userInitiated).async {
-            let uuids = self.afcClientList(udid: udid, hostID: hostID, path: "Documents/Data/Application")
-                .filter { $0.count == 36 && $0.contains("-") }
+            let netFlag = self.helperNetworkFlag
+            let target = "container:\(hostID)"
+            func helperArgs(_ extra: [String]) -> [String] {
+                var a = [udid]
+                if let f = netFlag { a.append(f) }
+                return a + extra
+            }
+            // ① 列出客体 UUID
+            let afcls = bundledHelper("afcls")
+            let (listOut, listCode) = self.runHelper(afcls, args: helperArgs([target, "Documents/Data/Application"]))
+            var uuids: [String] = []
+            if listCode == 0 {
+                for line in listOut.split(separator: "\n") {
+                    let name = line.split(separator: "\t", maxSplits: 1).first.map(String.init) ?? ""
+                    if name.count == 36 && name.contains("-") { uuids.append(name) }
+                }
+            }
             var guests: [GuestContainer] = []
-            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("afc-v2-lc", isDirectory: true)
-            try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-            for (idx, uuid) in uuids.enumerated() {
-                DispatchQueue.main.async { self.log("正在读取容器 \(idx + 1)/\(uuids.count)：\(uuid)") }
-                let plistPath = tmpDir.appendingPathComponent(uuid + ".plist").path
-                var bundleID = ""
-                if self.afcClientGet(udid: udid, hostID: hostID,
-                                      remote: "Documents/Data/Application/\(uuid)/LCContainerInfo.plist",
-                                      local: plistPath),
-                   let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
-                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-                    bundleID = dict["appIdentifier"] as? String ?? ""
+            if listCode == 0 && !uuids.isEmpty {
+                let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("afc-v2-lc", isDirectory: true)
+                try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                let afcget = bundledHelper("afcget")
+                for (idx, uuid) in uuids.enumerated() {
+                    DispatchQueue.main.async { self.log("正在读取容器 \(idx + 1)/\(uuids.count)：\(uuid)") }
+                    let plistPath = tmpDir.appendingPathComponent(uuid + ".plist").path
+                    try? FileManager.default.removeItem(atPath: plistPath)
+                    var bundleID = ""
+                    let (_, getCode) = self.runHelper(afcget, args: helperArgs([target, "Documents/Data/Application/\(uuid)/LCContainerInfo.plist", plistPath]))
+                    if getCode == 0,
+                       let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+                       let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                        bundleID = dict["appIdentifier"] as? String ?? ""
+                    }
+                    guard !bundleID.isEmpty else { continue }
+                    var displayName = bundleID
+                    let infoPath = tmpDir.appendingPathComponent(uuid + "-info.plist").path
+                    try? FileManager.default.removeItem(atPath: infoPath)
+                    let (_, infoCode) = self.runHelper(afcget, args: helperArgs([target, "Documents/Applications/\(bundleID).app/Info.plist", infoPath]))
+                    if infoCode == 0,
+                       let data = try? Data(contentsOf: URL(fileURLWithPath: infoPath)),
+                       let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                        displayName = (dict["CFBundleDisplayName"] as? String)
+                            ?? (dict["CFBundleName"] as? String)
+                            ?? bundleID
+                    }
+                    guests.append(GuestContainer(uuid: uuid, bundleID: bundleID, displayName: displayName))
                 }
-                guard !bundleID.isEmpty else { continue }
-                var displayName = bundleID
-                let infoPath = tmpDir.appendingPathComponent(uuid + "-info.plist").path
-                if self.afcClientGet(udid: udid, hostID: hostID,
-                                      remote: "Documents/Applications/\(bundleID).app/Info.plist",
-                                      local: infoPath),
-                   let data = try? Data(contentsOf: URL(fileURLWithPath: infoPath)),
-                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
-                    displayName = (dict["CFBundleDisplayName"] as? String)
-                        ?? (dict["CFBundleName"] as? String)
-                        ?? bundleID
-                }
-                guests.append(GuestContainer(uuid: uuid, bundleID: bundleID, displayName: displayName))
             }
             guests.sort { $0.displayName.localizedCompare($1.displayName) == .orderedAscending }
             DispatchQueue.main.async {
                 self.readingLC = false
                 self.lcGuests = guests
                 if guests.isEmpty {
-                    self.log("未读取到客体容器。请确认 LiveContainer 已导入 App，且容器内有 LCContainerInfo.plist。", kind: .error)
+                    let msg = listCode != 0
+                        ? "读取 LiveContainer 客体失败（afcls 退出码 \(listCode)），请确认手机亮屏、已解锁，点刷新重试"
+                        : "未读取到客体容器。请确认 LiveContainer 已导入 App，且容器内有 LCContainerInfo.plist。"
+                    self.setBrowseStatus(msg, isError: true)
                 } else {
                     self.log("已读取 \(guests.count) 个客体容器", kind: .ok)
                     for g in guests { self.log("  \(g.displayName)（\(g.bundleID)）→ \(g.uuid)") }
                     if self.lcGuestUUID == nil || !guests.contains(where: { $0.uuid == self.lcGuestUUID }) {
                         self.lcGuestUUID = guests.first?.uuid
                     }
-                    // v2.3.3：浏览范围的客体默认跟第一个容器
                     if self.browseGuestUUID == nil || !guests.contains(where: { $0.uuid == self.browseGuestUUID }) {
                         self.browseGuestUUID = guests.first?.uuid
                     }
                     if self.target == .liveContainer { self.applyDefaultDestDir() }
+                    if self.browseScope == .liveContainer { self.setBrowseStatus(nil) }
                 }
+                completion?()
             }
+        }
+    }
+
+    /// 补齐 LiveContainer 浏览的前提（宿主 → 客体列表），缺什么跑什么。
+    /// completion 在主线程调用，无论成功失败。
+    func ensureLCPrereq(then completion: (() -> Void)? = nil) {
+        if lcHostID == nil {
+            if sharedApps.isEmpty {
+                if scanningApps { return }  // 已在扫，等它跑完；用户再点刷新即可
+                scanApps {
+                    self.ensureLCPrereq(then: completion)
+                }
+                return
+            }
+            if let host = lcHosts.first?.bundleID {
+                lcHostID = host
+            } else {
+                setBrowseStatus("没有找到 LiveContainer 宿主：手机里没装 LiveContainer，或它没开启文件共享", isError: true)
+                completion?()
+                return
+            }
+        }
+        if lcGuests.isEmpty {
+            if readingLC { return }
+            readLCContainers(then: completion)
+            return
+        }
+        if browseGuestUUID == nil || !lcGuests.contains(where: { $0.uuid == browseGuestUUID }) {
+            browseGuestUUID = lcGuests.first?.uuid
+        }
+        completion?()
+    }
+
+    /// 切浏览范围时自动补前置步骤（v2.3.4）：切到 App 档没扫过就扫，
+    /// 切到 LiveContainer 档没读过客体就读；不自动点刷新，只把选择器备好。
+    func browseScopeChanged() {
+        remoteFiles = []
+        browsedOnce = false
+        setBrowseStatus(nil)
+        switch browseScope {
+        case .appDocuments, .appContainer:
+            if sharedApps.isEmpty && selectedDevice != nil && !scanningApps {
+                setBrowseStatus("正在扫描手机里的 App…", isError: false)
+                scanApps()
+            }
+        case .liveContainer:
+            if selectedDevice != nil && lcGuests.isEmpty {
+                setBrowseStatus("正在读取 LiveContainer 客体…", isError: false)
+                ensureLCPrereq()
+            }
+        case .media:
+            break
         }
     }
 
@@ -623,13 +729,46 @@ final class SenderModel: ObservableObject {
 
     /// 列出当前浏览范围的目录（afcls）。浏览范围独立于步骤 2，可切到
     /// 任意已开启文件共享的 App；未开启共享的 App 不在列表里。
-    func browseDirectory() {
-        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+    /// v2.3.4：前置步骤缺失时不再只写隐藏日志就返回，而是先自动跑缺失的
+    /// 步骤（扫 App / 读 LC 客体），跑完再列目录；仍缺失才在卡片内红字说明。
+    /// afterPrereq=true 表示已跑过一轮前置步骤，别再循环跑。
+    func browseDirectory(afterPrereq: Bool = false) {
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
         switch browseScope {
         case .appDocuments, .appContainer:
-            guard browseAppID != nil else { log("请先扫描 App 并在“手机文件”里选择一个 App", kind: .error); return }
+            if browseAppID == nil {
+                if sharedApps.isEmpty {
+                    if scanningApps {
+                        setBrowseStatus("正在扫描手机里的 App，请稍候再点刷新", isError: false)
+                        return
+                    }
+                    if afterPrereq {
+                        setBrowseStatus("没有可共享的 App：扫描后仍是空的，请确认手机已解锁、App 已装好，再点刷新重试", isError: true)
+                        return
+                    }
+                    setBrowseStatus("正在扫描手机里的 App…", isError: false)
+                    scanApps { self.browseDirectory(afterPrereq: true) }
+                    return
+                }
+                browseAppID = sharedApps.first?.bundleID
+            }
         case .liveContainer:
-            guard lcHostID != nil, browseGuestUUID != nil else { log("请先在步骤 2 读取 LiveContainer 容器，再在“手机文件”里选择客体", kind: .error); return }
+            if lcHostID == nil || lcGuests.isEmpty || browseGuestUUID == nil {
+                if readingLC || scanningApps {
+                    setBrowseStatus("正在读取 LiveContainer 客体，请稍候再点刷新", isError: false)
+                    return
+                }
+                if afterPrereq {
+                    setBrowseStatus("还是没读到 LiveContainer 客体：请确认手机里装了 LiveContainer、已导入游戏，手机亮屏解锁后点刷新重试", isError: true)
+                    return
+                }
+                setBrowseStatus("正在读取 LiveContainer 客体…", isError: false)
+                ensureLCPrereq { self.browseDirectory(afterPrereq: true) }
+                return
+            }
         case .media: break
         }
         guard !browsing else { return }
@@ -639,7 +778,7 @@ final class SenderModel: ObservableObject {
         let label = browseLabel()
         let netFlag = helperNetworkFlag
         let wifiSuffix = useNetwork ? "（Wi-Fi）" : ""
-        log("正在浏览手机：\(label)\(wifiSuffix)…")
+        setBrowseStatus("正在浏览手机：\(label)\(wifiSuffix)…", isError: false)
         DispatchQueue.global(qos: .userInitiated).async {
             let afcls = bundledHelper("afcls")
             var args = [udid]
@@ -667,13 +806,15 @@ final class SenderModel: ObservableObject {
                 if code != 0 {
                     self.remoteFiles = []
                     let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
-                    self.log("浏览失败：\(msg)", kind: .error)
+                    self.setBrowseStatus("浏览失败：\(msg)，请确认手机亮屏、已解锁，再点刷新重试", isError: true)
                     return
                 }
                 self.remoteFiles = files
                 if files.isEmpty {
+                    self.setBrowseStatus(nil)
                     self.log("目录为空：\(label)", kind: .info)
                 } else {
+                    self.setBrowseStatus(nil)
                     self.log("已列出 \(files.count) 项：\(label)", kind: .ok)
                 }
             }
@@ -682,8 +823,14 @@ final class SenderModel: ObservableObject {
 
     /// 提取一个文件到 Mac（afcget）。保存面板在主线程弹出，默认 ~/Downloads、原文件名。
     func extractFile(_ file: RemoteFile) {
-        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
-        guard !file.isDir else { log("文件夹暂不支持整包提取，请先进入该文件夹再提取里面的文件", kind: .error); return }
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
+        guard !file.isDir else {
+            setBrowseStatus("“\(file.name)”是文件夹，暂不支持整包提取；请先进入该文件夹再提取里面的文件", isError: true)
+            return
+        }
         guard extractingFile == nil else { return }
         let panel = NSSavePanel()
         panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
@@ -746,13 +893,14 @@ final class SenderModel: ObservableObject {
                 self.progressVisible = false
                 self.progress = ok ? 1 : self.progress
                 if ok && (total <= 0 || localSize == total) {
+                    self.setBrowseStatus(nil)
                     self.log("已提取到 Mac：\(localPath)（\(formatBytes(localSize))）", kind: .ok)
                     self.showToast("已提取：\(file.name)")
                 } else if ok {
-                    self.log("提取完成但大小不符：本地 \(formatBytes(localSize))，手机 \(formatBytes(total))，请核对文件", kind: .error)
+                    self.setBrowseStatus("提取完成但大小不符：本地 \(formatBytes(localSize))，手机 \(formatBytes(total))，请核对文件", isError: true)
                 } else {
                     let msg = output.split(separator: "\n").last.map(String.init) ?? "退出码 \(p.terminationStatus)"
-                    self.log("提取失败：\(msg)", kind: .error)
+                    self.setBrowseStatus("提取失败：\(msg)，请确认手机亮屏、已解锁，再试一次", isError: true)
                 }
             }
         }
@@ -760,7 +908,10 @@ final class SenderModel: ObservableObject {
 
     /// 删除一个手机文件（afcrm），先 NSAlert 确认，删后刷新列表。
     func deleteRemoteFile(_ file: RemoteFile) {
-        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
         guard deletingFile == nil else { return }
         let alert = NSAlert()
         alert.messageText = "确定删除“\(file.name)”吗？"
@@ -783,12 +934,13 @@ final class SenderModel: ObservableObject {
             DispatchQueue.main.async {
                 self.deletingFile = nil
                 if code == 0 {
+                    self.setBrowseStatus(nil)
                     self.log("已删除：\(file.name)", kind: .ok)
                     self.showToast("已删除：\(file.name)")
                     self.browseDirectory()
                 } else {
                     let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
-                    self.log("删除失败：\(msg)", kind: .error)
+                    self.setBrowseStatus("删除失败：\(msg)，请确认手机亮屏、已解锁，再试一次", isError: true)
                 }
             }
         }
@@ -1483,6 +1635,17 @@ struct ContentView: View {
                 .fixedSize()
                 .disabled(model.browsing || model.selectedDevice == nil)
             }
+            // v2.3.4：状态直接显示在卡片里（日志默认隐藏，只写日志等于没说）
+            if let s = model.browseStatus {
+                HStack(spacing: 4) {
+                    Image(systemName: model.browseStatusIsError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .font(.system(size: 11))
+                    Text(s)
+                        .font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundColor(model.browseStatusIsError ? Theme.danger : Theme.sub)
+            }
             // 浏览范围：全部已开启文件共享的 App，不只限于步骤 2 选中的那一个
             HStack(spacing: 8) {
                 Text("位置")
@@ -1497,8 +1660,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .onChange(of: model.browseScope) { _ in
-                    model.remoteFiles = []
-                    model.browsedOnce = false
+                    model.browseScopeChanged()
                 }
             }
             if model.browseScope == .appDocuments || model.browseScope == .appContainer {
@@ -1551,7 +1713,7 @@ struct ContentView: View {
                         .fixedSize()
                     Picker("", selection: $model.browseGuestUUID) {
                         if model.lcGuests.isEmpty {
-                            Text("请先在步骤 2 点“读取容器”").tag(String?.none)
+                            Text(model.readingLC ? "正在读取客体…" : "未读到客体，点刷新自动读取").tag(String?.none)
                         } else {
                             ForEach(model.lcGuests) { g in
                                 Text("\(g.displayName)（\(g.sublabel)）")
@@ -1572,6 +1734,11 @@ struct ContentView: View {
                         model.remoteFiles = []
                         model.browsedOnce = false
                     }
+                    Button("读取客体") { model.readLCContainers() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(model.readingLC || model.selectedDevice == nil)
                 }
             }
             Text("当前：\(model.browseLabel())")

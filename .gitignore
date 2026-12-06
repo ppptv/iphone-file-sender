@@ -1,0 +1,26 @@
+# macOS 构建产物
+*.app/
+build/
+*.zip
+*.dmg
+*.pkg
+
+# Swift / Xcode
+*.o
+*.d
+DerivedData/
+.xcodeproj/
+*.xcworkspace/
+*.xcuserdata/
+
+# C 构建产物
+*.a
+*.dylib
+*.so
+
+# 编辑器 / 系统
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/

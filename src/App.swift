@@ -1,0 +1,1233 @@
+// iPhone文件发送器 v2.3.1 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.1 对齐修复：并排卡片在 640 宽窗口下溢出（第 2 张卡被推出
+// 窗口外、标题被裁）。改动：并排阈值 640→720，默认窗口 640×480→
+// 760×480（最小 680×440），两张卡等宽且等高顶对齐，卡内 Picker /
+// 分段控件可收缩（长 App 名中间截断），设备选择器左对齐，错误
+// 提示 11pt 带图标左对齐；Wi-Fi 模式下无网络设备但 USB 已连接时
+// 提示可切回「自动 / USB」先用线传。其余保持 v2.3：Wi-Fi 传输、
+// 并排紧凑、浅色、蓝色 #0071e3、圆角 12、密度舒适、日志默认隐藏。
+// 功能与原版 v1.0 一致：idevice_id 枚举设备、applist 扫描 App、
+// afcput 经 house_arrest AFC 发送、afcclient 读取 LiveContainer 客体容器。
+// 关键：设备名/UDID、App 列表、文件、日志全部来自真机实时读取，绝不写死。
+
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+// MARK: - 主题（确认版）
+enum Theme {
+    static let bg = Color(red: 0xF5 / 255, green: 0xF5 / 255, blue: 0xF7 / 255)
+    static let card = Color.white
+    static let text = Color(red: 0x1D / 255, green: 0x1D / 255, blue: 0x1F / 255)
+    static let sub = Color(red: 0x86 / 255, green: 0x86 / 255, blue: 0x8B / 255)
+    static let line = Color(red: 0xE8 / 255, green: 0xE8 / 255, blue: 0xED / 255)
+    static let accent = Color(red: 0x00 / 255, green: 0x71 / 255, blue: 0xE3 / 255)
+    static let success = Color(red: 0x1E / 255, green: 0x9E / 255, blue: 0x4A / 255)
+    static let danger = Color(red: 0xD7 / 255, green: 0x2B / 255, blue: 0x1E / 255)
+}
+
+// MARK: - 数据模型
+struct Device: Identifiable, Hashable {
+    let udid: String
+    let name: String
+    let isNetwork: Bool  // v2.3：true = 仅通过 Wi-Fi（网络）发现，未走 USB
+    var id: String { udid }
+    var shortUDID: String { String(udid.suffix(8)) }
+    var label: String { "\(name) · \(shortUDID)" }
+    var transportLabel: String { isNetwork ? "Wi-Fi" : "USB" }
+}
+
+/// v2.3 连接模式：自动（优先 USB，无 USB 时走 Wi-Fi）/ 仅 USB / 仅 Wi-Fi
+enum ConnectionMode: String, CaseIterable, Identifiable {
+    case auto = "自动"
+    case usb = "USB"
+    case wifi = "Wi-Fi"
+    var id: String { rawValue }
+}
+
+struct SharedAppInfo: Identifiable, Hashable {
+    let bundleID: String
+    let name: String
+    let fileSharing: Bool
+    var id: String { bundleID }
+    var label: String { "\(name) · \(bundleID)" }
+}
+
+struct GuestContainer: Identifiable, Hashable {
+    let uuid: String
+    let bundleID: String
+    let displayName: String
+    var id: String { uuid }
+    var label: String { "\(displayName) · \(bundleID)" }
+    var sublabel: String { String(uuid.prefix(8)) + "…" + String(uuid.suffix(4)) }
+}
+
+struct QueuedFile: Identifiable, Hashable {
+    let id = UUID()
+    let url: URL
+    var name: String { url.lastPathComponent }
+    var size: Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+    }
+    var sent = false
+}
+
+enum LogKind { case info, ok, error }
+struct LogLine: Identifiable {
+    let id = UUID()
+    let time: String
+    let text: String
+    let kind: LogKind
+}
+
+enum Target: String, CaseIterable, Identifiable {
+    case media = "共享目录"
+    case appDocuments = "App 共享目录"
+    case appContainer = "App 容器"
+    case liveContainer = "LiveContainer"
+    var id: String { rawValue }
+}
+
+// MARK: - Shell 工具
+func shellQuote(_ s: String) -> String {
+    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
+/// 经 /bin/zsh -c 执行命令，返回 (stdout+stderr, 退出码)
+func runShell(_ command: String) -> (String, Int32) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    p.arguments = ["-c", command]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    do { try p.run() } catch { return ("启动失败：\(error.localizedDescription)", -1) }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (String(data: data, encoding: .utf8) ?? "", p.terminationStatus)
+}
+
+func stripANSI(_ s: String) -> String {
+    s.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+}
+
+func homebrewBin(_ name: String) -> String {
+    for base in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let p = base + "/" + name
+        if FileManager.default.isExecutableFile(atPath: p) { return p }
+    }
+    return name
+}
+
+func bundledHelper(_ name: String) -> String {
+    let bundleDir = Bundle.main.bundlePath + "/Contents/MacOS/" + name
+    if FileManager.default.isExecutableFile(atPath: bundleDir) { return bundleDir }
+    if let exe = Bundle.main.executableURL {
+        let alt = exe.deletingLastPathComponent().appendingPathComponent(name).path
+        if FileManager.default.isExecutableFile(atPath: alt) { return alt }
+    }
+    return homebrewBin(name)
+}
+
+func formatBytes(_ n: Int64) -> String {
+    let f = ByteCountFormatter()
+    f.countStyle = .file
+    return f.string(fromByteCount: n)
+}
+
+func nowTime() -> String {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss"
+    return f.string(from: Date())
+}
+
+// MARK: - SenderModel
+final class SenderModel: ObservableObject {
+    @Published var devices: [Device] = []
+    @Published var selectedUDID: String? = nil
+    @Published var refreshingDevices = false
+    @Published var connectionMode: ConnectionMode = .auto  // v2.3
+    @Published var usbDevicePresent = false  // v2.3.1：未过滤的发现结果里是否有 USB 设备（Wi-Fi 模式下无网络设备时提示切回 USB 用）
+
+    @Published var target: Target = .appDocuments
+    @Published var destDir: String = "Documents"
+    @Published var sharedApps: [SharedAppInfo] = []
+    @Published var sharedAppID: String? = nil
+    @Published var scanningApps = false
+    @Published var scannedOnce = false
+
+    @Published var lcHostID: String? = nil
+    @Published var lcGuests: [GuestContainer] = []
+    @Published var lcGuestUUID: String? = nil
+    @Published var readingLC = false
+
+    @Published var files: [QueuedFile] = []
+    @Published var isDropTargeted = false
+
+    @Published var sending = false
+    @Published var progress: Double = 0
+    @Published var progressVisible = false
+    @Published var toast: String? = nil
+    @Published var logExpanded = true
+    @Published var showLog = false  // v2.2：日志默认隐藏，靠底部“显示日志”切换
+
+    @Published var logLines: [LogLine] = []
+
+    var selectedDevice: Device? { devices.first { $0.udid == selectedUDID } }
+    /// 当前选中设备是否走无线：网络设备，或连接模式强制 Wi-Fi 时
+    var useNetwork: Bool {
+        guard let d = selectedDevice else { return false }
+        return d.isNetwork || connectionMode == .wifi
+    }
+    /// 传给 applist/afcput 的网络参数：Wi-Fi 模式下用 --network-only
+    /// 强制走无线（否则 USB 与网络同时在线时可能仍走 USB）；自动模式
+    /// 下网络设备用 --network（USB|网络查找，仅网络可用时即走 Wi-Fi）。
+    var helperNetworkFlag: String? {
+        guard useNetwork else { return nil }
+        if connectionMode == .wifi { return "--network-only" }
+        return "--network"
+    }
+    /// afcclient 的网络参数（Wi-Fi 时加 -n）
+    var afcClientNetworkFlag: String { useNetwork ? " -n" : "" }
+    /// Wi-Fi 时 afcclient 建立连接很慢（实测约 35~45 秒），放宽超时
+    var afcTimeout: Int { useNetwork ? 90 : 25 }
+    var selectedApp: SharedAppInfo? { sharedApps.first { $0.bundleID == sharedAppID } }
+    var lcHosts: [SharedAppInfo] { sharedApps.filter { $0.bundleID.hasPrefix("com.kdt.livecontainer") } }
+    var selectedGuest: GuestContainer? { lcGuests.first { $0.uuid == lcGuestUUID } }
+    var canSend: Bool { selectedDevice != nil && !files.isEmpty && !sending }
+    var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+
+    init() {
+        log("iPhone文件发送器 v2.3.1 已启动", kind: .info)
+        log("请连接 iPhone（USB 或同一 Wi-Fi）并解锁、信任此电脑", kind: .info)
+    }
+
+    // MARK: 日志
+    func log(_ text: String, kind: LogKind = .info) {
+        DispatchQueue.main.async {
+            self.logLines.append(LogLine(time: nowTime(), text: text, kind: kind))
+            if self.logLines.count > 500 { self.logLines.removeFirst(self.logLines.count - 500) }
+        }
+    }
+    func clearLog() { logLines = [] }
+    func copyLog() {
+        let text = logLines.map { "[\($0.time)] \($0.text)" }.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast("日志已复制")
+    }
+    func showToast(_ text: String) {
+        DispatchQueue.main.async {
+            self.toast = text
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                if self.toast == text { self.toast = nil }
+            }
+        }
+    }
+
+    // MARK: 设备（v2.3：USB + Wi-Fi 一起扫，按 UDID 合并；同时在线算 USB）
+    func refreshDevices() {
+        guard !refreshingDevices else { return }
+        refreshingDevices = true
+        let mode = connectionMode  // 主线程先取，避免后台线程读 @Published
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ideviceID = homebrewBin("idevice_id")
+            // USB 列表
+            let (usbOut, usbCode) = runShell("\(shellQuote(ideviceID)) -l")
+            var usbUDIDs: [String] = []
+            if usbCode == 0 {
+                for line in usbOut.split(separator: "\n") {
+                    let udid = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !udid.isEmpty { usbUDIDs.append(udid) }
+                }
+            }
+            // 网络（Wi-Fi）列表，行格式为 "UDID (Network)" 或 "UDID (USB)"
+            let (netOut, netCode) = runShell("\(shellQuote(ideviceID)) -l -n")
+            var netUDIDs: [String] = []
+            if netCode == 0 {
+                for line in netOut.split(separator: "\n") {
+                    var t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t.hasSuffix("(Network)") {
+                        t = String(t.dropLast("(Network)".count)).trimmingCharacters(in: .whitespaces)
+                        if !t.isEmpty { netUDIDs.append(t) }
+                    }
+                }
+            }
+            // 合并：USB 优先；仅在网络列表里的才是 Wi-Fi 设备
+            var allUDIDs: [(String, Bool)] = []  // (udid, isNetwork)
+            for u in usbUDIDs { allUDIDs.append((u, false)) }
+            for u in netUDIDs where !usbUDIDs.contains(u) { allUDIDs.append((u, true)) }
+            var found: [Device] = []
+            for (udid, isNet) in allUDIDs {
+                var name = ""
+                let idevicename = homebrewBin("idevicename")
+                let netFlag = isNet ? " -n" : ""
+                let (nOut, nCode) = runShell("\(shellQuote(idevicename))\(netFlag) -u \(shellQuote(udid))")
+                if nCode == 0 { name = nOut.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if name.isEmpty {
+                    let ideviceinfo = homebrewBin("ideviceinfo")
+                    let (iOut, iCode) = runShell("\(shellQuote(ideviceinfo))\(netFlag) -u \(shellQuote(udid)) -k DeviceName")
+                    if iCode == 0 { name = iOut.trimmingCharacters(in: .whitespacesAndNewlines) }
+                }
+                if name.isEmpty { name = "iPhone · \(String(udid.suffix(8)))" }
+                found.append(Device(udid: udid, name: name, isNetwork: isNet))
+            }
+            // 连接模式过滤：USB 只留 USB 设备，Wi-Fi 只留网络设备，自动全留
+            let visible: [Device]
+            switch mode {
+            case .usb: visible = found.filter { !$0.isNetwork }
+            case .wifi: visible = found.filter { $0.isNetwork }
+            case .auto: visible = found
+            }
+            DispatchQueue.main.async {
+                self.refreshingDevices = false
+                self.usbDevicePresent = found.contains { !$0.isNetwork }  // v2.3.1：不过滤的原始结果
+                let previous = self.selectedUDID
+                self.devices = visible
+                if let prev = previous, visible.contains(where: { $0.udid == prev }) {
+                    self.selectedUDID = prev
+                } else {
+                    // 自动模式优先选 USB 设备
+                    self.selectedUDID = visible.first(where: { !$0.isNetwork })?.udid ?? visible.first?.udid
+                }
+                if visible.isEmpty {
+                    if found.isEmpty {
+                        self.log("未发现 iPhone：请插线连接，或确认手机与 Mac 在同一 Wi-Fi 且已开 Wi-Fi 同步、解锁并信任此电脑", kind: .error)
+                    } else {
+                        self.log("当前连接模式（\(mode.rawValue)）下没有设备", kind: .error)
+                    }
+                } else {
+                    for d in visible {
+                        self.log("已发现设备：\(d.name)（\(d.udid)，\(d.transportLabel)）", kind: .ok)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: 扫描 App
+    func scanApps() {
+        guard let udid = selectedUDID else {
+            log("请先选择 iPhone", kind: .error); return
+        }
+        guard !scanningApps else { return }
+        scanningApps = true
+        let netFlag = helperNetworkFlag.map { " \($0)" } ?? ""  // 主线程先取
+        let wifiSuffix = useNetwork ? "（Wi-Fi）" : ""
+        log("正在扫描手机内已安装 App 的共享目录…\(wifiSuffix)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let applist = bundledHelper("applist")
+            let (out, code) = runShell("\(shellQuote(applist)) \(shellQuote(udid))\(netFlag)")
+            var apps: [SharedAppInfo] = []
+            if code == 0 {
+                for line in out.split(separator: "\n") {
+                    let parts = line.split(separator: "\t", maxSplits: 2).map(String.init)
+                    guard parts.count == 3 else { continue }
+                    let flag = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                    apps.append(SharedAppInfo(bundleID: parts[0], name: parts[1], fileSharing: flag == "1" || flag.lowercased() == "true"))
+                }
+            }
+            let sharing = apps.filter { $0.fileSharing }.sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
+            DispatchQueue.main.async {
+                self.scanningApps = false
+                self.scannedOnce = true
+                if code != 0 {
+                    self.log("枚举已安装 App 失败（退出码 \(code)）", kind: .error)
+                    return
+                }
+                self.sharedApps = sharing
+                self.log("已安装 \(apps.count) 个 App，其中 \(sharing.count) 个声明了文件共享", kind: .ok)
+                for a in sharing { self.log("  \(a.name)（\(a.bundleID)）→ Documents", kind: .info) }
+                if self.sharedAppID == nil || !sharing.contains(where: { $0.bundleID == self.sharedAppID }) {
+                    self.sharedAppID = sharing.first?.bundleID
+                }
+                if self.lcHostID == nil || !self.lcHosts.contains(where: { $0.bundleID == self.lcHostID }) {
+                    self.lcHostID = self.lcHosts.first?.bundleID
+                }
+            }
+        }
+    }
+
+    // MARK: 目标
+    func targetArg() -> String {
+        switch target {
+        case .media: return "-"
+        case .appDocuments: return "documents:\(sharedAppID ?? "")"
+        case .appContainer: return "container:\(sharedAppID ?? "")"
+        case .liveContainer: return "container:\(lcHostID ?? "")"
+        }
+    }
+
+    func remotePath(for file: QueuedFile) -> String {
+        var dir = destDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if dir.isEmpty { dir = "/" }
+        if dir == "/" { return "/" + file.name }
+        if dir.hasSuffix("/") { return dir + file.name }
+        return dir + "/" + file.name
+    }
+
+    func computedLine() -> String {
+        if files.isEmpty {
+            return "目标：\(targetArg()) → \(destDir.isEmpty ? "/" : destDir)/〈文件名〉"
+        }
+        return "目标：\(targetArg()) → \(remotePath(for: files[0]))" + (files.count > 1 ? "（等 \(files.count) 个文件）" : "")
+    }
+
+    func applyDefaultDestDir() {
+        switch target {
+        case .media: destDir = "/Downloads"
+        case .appDocuments: destDir = "Documents"
+        case .appContainer: destDir = "/"
+        case .liveContainer:
+            if let g = selectedGuest {
+                destDir = "Documents/Data/Application/\(g.uuid)/Documents"
+            } else {
+                destDir = "Documents/Data/Application/"
+            }
+        }
+    }
+
+    // MARK: LiveContainer 客体容器
+    func afcClientList(udid: String, hostID: String, path: String) -> [String] {
+        let afc = homebrewBin("afcclient")
+        let cmd = "printf 'ls \(shellQuote(path))\nquit\n' | timeout \(afcTimeout) \(shellQuote(afc))\(afcClientNetworkFlag) -u \(shellQuote(udid)) --documents \(shellQuote(hostID))"
+        let (out, _) = runShell(cmd)
+        let clean = stripANSI(out)
+        var items: [String] = []
+        for line in clean.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty || t.hasPrefix("afc:") || t.hasPrefix("Available") || t.contains("commands:") { continue }
+            if t.hasPrefix("Error:") { continue }
+            items.append(t)
+        }
+        return items
+    }
+
+    func afcClientGet(udid: String, hostID: String, remote: String, local: String) -> Bool {
+        let afc = homebrewBin("afcclient")
+        let cmd = "printf 'get \(shellQuote(remote)) \(shellQuote(local))\nquit\n' | timeout \(afcTimeout) \(shellQuote(afc))\(afcClientNetworkFlag) -u \(shellQuote(udid)) --documents \(shellQuote(hostID))"
+        let (_, code) = runShell(cmd)
+        return code == 0 && FileManager.default.fileExists(atPath: local)
+    }
+
+    func readLCContainers() {
+        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+        guard let hostID = lcHostID else { log("请先识别或填写 LiveContainer 宿主 Bundle ID", kind: .error); return }
+        guard !readingLC else { return }
+        readingLC = true
+        log("正在读取 LiveContainer 客体容器…")
+        if useNetwork { log("Wi-Fi 下读取容器较慢（每次连接约半分钟），请保持手机亮屏、不要锁屏", kind: .info) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let uuids = self.afcClientList(udid: udid, hostID: hostID, path: "Documents/Data/Application")
+                .filter { $0.count == 36 && $0.contains("-") }
+            var guests: [GuestContainer] = []
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("afc-v2-lc", isDirectory: true)
+            try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            for (idx, uuid) in uuids.enumerated() {
+                DispatchQueue.main.async { self.log("正在读取容器 \(idx + 1)/\(uuids.count)：\(uuid)") }
+                let plistPath = tmpDir.appendingPathComponent(uuid + ".plist").path
+                var bundleID = ""
+                if self.afcClientGet(udid: udid, hostID: hostID,
+                                      remote: "Documents/Data/Application/\(uuid)/LCContainerInfo.plist",
+                                      local: plistPath),
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                    bundleID = dict["appIdentifier"] as? String ?? ""
+                }
+                guard !bundleID.isEmpty else { continue }
+                var displayName = bundleID
+                let infoPath = tmpDir.appendingPathComponent(uuid + "-info.plist").path
+                if self.afcClientGet(udid: udid, hostID: hostID,
+                                      remote: "Documents/Applications/\(bundleID).app/Info.plist",
+                                      local: infoPath),
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: infoPath)),
+                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+                    displayName = (dict["CFBundleDisplayName"] as? String)
+                        ?? (dict["CFBundleName"] as? String)
+                        ?? bundleID
+                }
+                guests.append(GuestContainer(uuid: uuid, bundleID: bundleID, displayName: displayName))
+            }
+            guests.sort { $0.displayName.localizedCompare($1.displayName) == .orderedAscending }
+            DispatchQueue.main.async {
+                self.readingLC = false
+                self.lcGuests = guests
+                if guests.isEmpty {
+                    self.log("未读取到客体容器。请确认 LiveContainer 已导入 App，且容器内有 LCContainerInfo.plist。", kind: .error)
+                } else {
+                    self.log("已读取 \(guests.count) 个客体容器", kind: .ok)
+                    for g in guests { self.log("  \(g.displayName)（\(g.bundleID)）→ \(g.uuid)") }
+                    if self.lcGuestUUID == nil || !guests.contains(where: { $0.uuid == self.lcGuestUUID }) {
+                        self.lcGuestUUID = guests.first?.uuid
+                    }
+                    if self.target == .liveContainer { self.applyDefaultDestDir() }
+                }
+            }
+        }
+    }
+
+    // MARK: 查看目录
+    func viewDirectory() {
+        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+        let afc = homebrewBin("afcclient")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var items: [String] = []
+            var failed = false
+            switch self.target {
+            case .media:
+                let dir = self.destDir.isEmpty ? "Downloads" : self.destDir.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let cmd = "printf 'ls \(shellQuote(dir))\nquit\n' | timeout \(self.useNetwork ? 90 : 20) \(shellQuote(afc))\(self.afcClientNetworkFlag) -u \(shellQuote(udid))"
+                let (out, code) = runShell(cmd)
+                if code != 0 { failed = true } else {
+                    items = stripANSI(out).split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty && !$0.hasPrefix("afc:") && !$0.hasPrefix("Available") && !$0.contains("commands:") && !$0.hasPrefix("Error:") }
+                }
+            case .appDocuments, .appContainer:
+                guard let appID = self.sharedAppID else { DispatchQueue.main.async { self.log("请先扫描并选择 App", kind: .error) }; return }
+                items = self.afcClientList(udid: udid, hostID: appID, path: self.destDir.isEmpty ? "Documents" : self.destDir)
+            case .liveContainer:
+                guard let hostID = self.lcHostID else { DispatchQueue.main.async { self.log("请先选择 LiveContainer 宿主", kind: .error) }; return }
+                items = self.afcClientList(udid: udid, hostID: hostID, path: self.destDir.isEmpty ? "Documents" : self.destDir)
+            }
+            DispatchQueue.main.async {
+                if failed || items.isEmpty {
+                    self.log("目录为空或不存在：\(self.destDir)（可点“发送”后由 afcput 创建远端文件）", kind: .info)
+                } else {
+                    self.log("目录 \(self.destDir)（\(items.count) 项）：", kind: .ok)
+                    for it in items.prefix(40) { self.log("  \(it)") }
+                    if items.count > 40 { self.log("  …还有 \(items.count - 40) 项") }
+                }
+            }
+        }
+    }
+
+    // MARK: 发送
+    func addFiles(_ urls: [URL]) {
+        var added = 0
+        for url in urls {
+            guard !files.contains(where: { $0.url == url }) else { continue }
+            files.append(QueuedFile(url: url))
+            added += 1
+        }
+        if added > 0 { log("已加入 \(added) 个文件（共 \(files.count) 个，\(formatBytes(totalBytes))）") }
+    }
+
+    func pickFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        if panel.runModal() == .OK { addFiles(panel.urls) }
+    }
+
+    func send() {
+        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+        guard !files.isEmpty else { log("请先选择要发送的文件", kind: .error); return }
+        guard !sending else { return }
+        let targetArg = self.targetArg()
+        let dest = self.destDir
+        let queue = files
+        let netFlag = self.helperNetworkFlag  // 主线程先取（Wi-Fi 时为 --network/--network-only）
+        let wifiSuffix = self.useNetwork ? "（Wi-Fi）" : ""
+        sending = true
+        progressVisible = true
+        progress = 0
+        log("开始发送 \(queue.count) 个文件到 \(targetArg) → \(dest)\(wifiSuffix)…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let afcput = bundledHelper("afcput")
+            var okCount = 0
+            var failCount = 0
+            var sentBytes: Int64 = 0
+            let total = self.totalBytes
+            for (idx, file) in queue.enumerated() {
+                let remote = self.remotePath(for: file)
+                DispatchQueue.main.async { self.log("正在发送 \(idx + 1)/\(queue.count)：\(file.name)（\(formatBytes(file.size))）→ \(remote)") }
+                let (done, sent) = self.runAfcput(afcput: afcput, udid: udid, target: targetArg,
+                                                  local: file.url.path, remote: remote,
+                                                  baseSent: sentBytes, total: total, netFlag: netFlag)
+                if done {
+                    okCount += 1
+                    sentBytes += file.size
+                    DispatchQueue.main.async {
+                        if let i = self.files.firstIndex(where: { $0.url == file.url }) { self.files[i].sent = true }
+                        self.log("已发送：\(file.name)", kind: .ok)
+                    }
+                } else {
+                    failCount += 1
+                    sentBytes += sent
+                    DispatchQueue.main.async { self.log("发送失败：\(file.name)，可点“查看目录”确认远端路径", kind: .error) }
+                }
+                DispatchQueue.main.async { self.progress = total > 0 ? Double(sentBytes) / Double(total) : 0 }
+            }
+            DispatchQueue.main.async {
+                self.sending = false
+                self.progress = failCount == 0 ? 1 : self.progress
+                if failCount == 0 {
+                    self.log("发送完成：\(okCount) 个文件", kind: .ok)
+                    self.showToast("发送完成 · \(okCount) 个文件")
+                } else {
+                    self.log("发送结束：成功 \(okCount) 个，失败 \(failCount) 个", kind: .error)
+                    self.showToast("发送结束 · 成功 \(okCount) 个，失败 \(failCount) 个")
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    if !self.sending { self.progressVisible = false }
+                }
+            }
+        }
+    }
+
+    /// 运行一次 afcput，解析 PROGRESS 行更新进度。返回 (成功, 本文件已发送字节)。
+    private func runAfcput(afcput: String, udid: String, target: String, local: String, remote: String,
+                           baseSent: Int64, total: Int64, netFlag: String? = nil) -> (Bool, Int64) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: afcput)
+        var args = [udid]
+        if let f = netFlag { args.append(f) }
+        args += [target, local, remote]
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        var lastSent: Int64 = 0
+        var sawDone = false
+        var output = ""
+        let handle = pipe.fileHandleForReading
+        handle.readabilityHandler = { h in
+            let data = h.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            output += chunk
+            for line in chunk.split(separator: "\n") {
+                let parts = line.split(separator: " ")
+                if parts.count == 3 && parts[0] == "PROGRESS",
+                   let sent = Int64(parts[1]), let tot = Int64(parts[2]), tot > 0 {
+                    lastSent = sent
+                    let frac = total > 0 ? Double(baseSent + sent) / Double(total) : 0
+                    DispatchQueue.main.async { self.progress = min(max(frac, 0), 1) }
+                }
+                if line.hasPrefix("DONE") { sawDone = true }
+            }
+        }
+        do { try p.run() } catch {
+            DispatchQueue.main.async { self.log("启动上传组件失败：\(error.localizedDescription)", kind: .error) }
+            return (false, 0)
+        }
+        p.waitUntilExit()
+        handle.readabilityHandler = nil
+        let rest = handle.readDataToEndOfFile()
+        if let tail = String(data: rest, encoding: .utf8), !tail.isEmpty { output += tail }
+        if p.terminationStatus != 0 {
+            let msg = output.split(separator: "\n").last.map(String.init) ?? "退出码 \(p.terminationStatus)"
+            DispatchQueue.main.async { self.log("afcput 失败：\(msg)", kind: .error) }
+            return (false, lastSent)
+        }
+        return (sawDone || p.terminationStatus == 0, lastSent)
+    }
+}
+
+// MARK: - UI 组件
+struct StepCircle: View {
+    let n: Int
+    var body: some View {
+        Text("\(n)")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(.white)
+            .frame(width: 20, height: 20)
+            .background(Theme.accent)
+            .clipShape(Circle())
+    }
+}
+
+struct Card<Content: View>: View {
+    let content: Content
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) { content }
+            .padding(12)
+            .background(Theme.card)
+            .cornerRadius(12)
+            .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 2)
+    }
+}
+
+struct SectionTitle: View {
+    let n: Int
+    let title: String
+    var body: some View {
+        HStack(spacing: 6) {
+            StepCircle(n: n)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Theme.text)
+            Spacer()
+        }
+    }
+}
+
+// MARK: - ContentView（v2.2 并排紧凑，日志默认隐藏）
+struct ContentView: View {
+    @StateObject private var model = SenderModel()
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            GeometryReader { geo in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        header
+                        if geo.size.width >= 720 {  // v2.3.1：阈值 640→720；720 宽时每张卡 (720-24-10)/2=343，卡内 319，够放收缩后的内容；<720 单列
+                            HStack(alignment: .top, spacing: 10) {
+                                deviceCard
+                                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                                    .layoutPriority(0)
+                                targetCard
+                                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                                    .layoutPriority(0)
+                            }
+                        } else {
+                            deviceCard
+                            targetCard
+                        }
+                        fileCard
+                        actionArea
+                        logToggleRow
+                        if model.showLog { logCard }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .background(Theme.bg)
+            }
+            if let toast = model.toast {
+                Text(toast)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.82))
+                    .cornerRadius(20)
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
+            }
+        }
+        .frame(minWidth: 680, minHeight: 440)
+        .onAppear {
+            model.refreshDevices()
+            // 默认窗口 760x480（v2.3.1：640→760；760 宽时每张卡 (760-24-10)/2=363，卡内 339，留有余量），最小 680x440
+            DispatchQueue.main.async {
+                if let window = NSApp.windows.first {
+                    window.setContentSize(NSSize(width: 760, height: 480))
+                    window.minSize = NSSize(width: 680, height: 440)
+                }
+            }
+        }
+        .onChange(of: model.target) { _ in model.applyDefaultDestDir() }
+        .onChange(of: model.lcGuestUUID) { _ in
+            if model.target == .liveContainer { model.applyDefaultDestDir() }
+        }
+        .onChange(of: model.sharedAppID) { _ in
+            if model.target == .appDocuments || model.target == .appContainer { model.applyDefaultDestDir() }
+        }
+    }
+
+    // MARK: 顶栏
+    private var header: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(LinearGradient(colors: [Color(red: 0x0A / 255, green: 0x84 / 255, blue: 0xFF / 255),
+                                                   Color(red: 0x00 / 255, green: 0x57 / 255, blue: 0xD9 / 255)],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.white)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                Text("iPhone文件发送器")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(Theme.text)
+                Text("通过 USB / Wi-Fi 把文件发到 iPhone")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.sub)
+            }
+            Spacer()
+            if let dev = model.selectedDevice {
+                Label(dev.name, systemImage: "iphone")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Theme.success)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.success.opacity(0.1))
+                    .cornerRadius(20)
+            } else {
+                Label("未连接", systemImage: "iphone.slash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Theme.danger)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.danger.opacity(0.08))
+                    .cornerRadius(20)
+            }
+        }
+    }
+
+    // MARK: 卡片 1 — 设备（v2.3：连接模式 自动/USB/Wi-Fi + 传输方式徽标）
+    private var deviceCard: some View {
+        Card {
+            SectionTitle(n: 1, title: "选择 iPhone")
+            Picker("", selection: $model.connectionMode) {
+                ForEach(ConnectionMode.allCases) { m in Text(m.rawValue).tag(m) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .fixedSize(horizontal: false, vertical: true)
+            .onChange(of: model.connectionMode) { _ in model.refreshDevices() }
+            HStack(spacing: 8) {
+                Picker("", selection: $model.selectedUDID) {
+                    if model.devices.isEmpty {
+                        Text("未发现设备").tag(String?.none)
+                    } else {
+                        ForEach(model.devices) { d in
+                            Text("\(d.label) · \(d.transportLabel)")
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .tag(String?.some(d.udid))
+                        }
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .disabled(model.devices.isEmpty)
+                if let dev = model.selectedDevice {
+                    Text(dev.transportLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(dev.isNetwork ? Theme.success : Theme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background((dev.isNetwork ? Theme.success : Theme.accent).opacity(0.1))
+                        .cornerRadius(20)
+                        .fixedSize()
+                }
+                Button(model.refreshingDevices ? "刷新中…" : "刷新") {
+                    model.refreshDevices()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(model.refreshingDevices)
+            }
+            // v2.3.1：状态/错误提示 11pt、左对齐、带图标、按内容换行不裁切
+            VStack(alignment: .leading, spacing: 4) {
+                if model.devices.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.danger)
+                        Text("未发现 iPhone：请插线连接，或确认手机与 Mac 在同一 Wi-Fi 且已开 Wi-Fi 同步、解锁并信任此电脑。")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.danger)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    // v2.3.1：Wi-Fi 模式下无网络设备、但 USB 已连接时，给出切回 USB 的提示（不把 USB 设备冒充成 Wi-Fi 设备）
+                    if model.connectionMode == .wifi && model.usbDevicePresent {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "link")
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.accent)
+                            Text("USB 已连接，可切回「自动 / USB」先用线传。")
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.accent)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else {
+                    Text("已连接 \(model.devices.count) 台设备" + (model.selectedDevice.map { " · 当前：\($0.name)（\($0.udid)，\($0.transportLabel)）" } ?? ""))
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.sub)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if model.useNetwork {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.sub)
+                    Text("Wi-Fi 传输较慢，请保持手机亮屏、同一 Wi-Fi，传大文件建议插线。")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.sub)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    // MARK: 卡片 2 — 目的地
+    private var targetCard: some View {
+        Card {
+            SectionTitle(n: 2, title: "发送到哪里")
+            Picker("", selection: $model.target) {
+                ForEach(Target.allCases) { t in Text(t.rawValue).tag(t) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .fixedSize(horizontal: false, vertical: true)
+
+            switch model.target {
+            case .media:
+                Text("发送到手机共享目录，文件会出现在“文件”App 的下载项里。")
+                    .font(.system(size: 12)).foregroundColor(Theme.sub)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .appDocuments, .appContainer:
+                HStack(spacing: 8) {
+                    Button(model.scanningApps ? "扫描中…" : "扫描 App 共享目录") {
+                        model.scanApps()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .disabled(model.scanningApps || model.selectedDevice == nil)
+                    Spacer()
+                    if model.scannedOnce {
+                        Text("已扫描 \(model.sharedApps.count) 个可共享 App")
+                            .font(.system(size: 12)).foregroundColor(Theme.sub)
+                            .lineLimit(1)
+                    }
+                }
+                HStack {
+                    Text("App").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                    Picker("", selection: $model.sharedAppID) {
+                        if model.sharedApps.isEmpty {
+                            Text(model.scannedOnce ? "没有可共享的 App" : "请先点“扫描”").tag(String?.none)
+                        } else {
+                            ForEach(model.sharedApps) { a in
+                                Text(a.label)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .tag(String?.some(a.bundleID))
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .disabled(model.sharedApps.isEmpty)
+                }
+            case .liveContainer:
+                Text("把文件发进 LiveContainer 里的某个客体 App（游戏）容器。")
+                    .font(.system(size: 12)).foregroundColor(Theme.sub)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text("宿主").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                    Picker("", selection: $model.lcHostID) {
+                        if model.lcHosts.isEmpty {
+                            Text(model.scannedOnce ? "未找到 LiveContainer" : "请先在上方扫描 App").tag(String?.none)
+                        } else {
+                            ForEach(model.lcHosts) { h in
+                                Text(h.label)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .tag(String?.some(h.bundleID))
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .disabled(model.lcHosts.isEmpty)
+                }
+                HStack(spacing: 8) {
+                    Button(model.readingLC ? "读取中…" : "读取容器") {
+                        model.readLCContainers()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(model.readingLC || model.lcHostID == nil)
+                    Spacer()
+                    if !model.lcGuests.isEmpty {
+                        Text("已读取 \(model.lcGuests.count) 个容器")
+                            .font(.system(size: 12)).foregroundColor(Theme.sub)
+                            .lineLimit(1)
+                    }
+                }
+                HStack {
+                    Text("容器").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                    Picker("", selection: $model.lcGuestUUID) {
+                        if model.lcGuests.isEmpty {
+                            Text("请先点“读取容器”").tag(String?.none)
+                        } else {
+                            ForEach(model.lcGuests) { g in
+                                Text("\(g.displayName)（\(g.sublabel)）")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .tag(String?.some(g.uuid))
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .disabled(model.lcGuests.isEmpty)
+                }
+                if let g = model.selectedGuest {
+                    Text("客体 App：\(g.bundleID) · 容器 \(g.uuid)")
+                        .font(.system(size: 12)).foregroundColor(Theme.sub)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("目录").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                    .fixedSize()
+                TextField("", text: $model.destDir)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("查看目录") { model.viewDirectory() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(model.selectedDevice == nil)
+            }
+            Text(model.computedLine())
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(Theme.sub)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(hintForTarget())
+                .font(.system(size: 12))
+                .foregroundColor(Theme.sub)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func hintForTarget() -> String {
+        switch model.target {
+        case .media: return "共享目录默认 /Downloads。"
+        case .appDocuments: return "App 共享目录由扫描结果自动填入；填子目录可发到更深的位置。"
+        case .appContainer: return "App 模式填 / 表示应用目录根。"
+        case .liveContainer: return "默认发到客体容器的 Documents；改目录可发到其子文件夹（如 Documents/dm）。"
+        }
+    }
+
+    // MARK: 卡片 3 — 文件
+    private var fileCard: some View {
+        Card {
+            SectionTitle(n: 3, title: "选择文件")
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(model.isDropTargeted ? Theme.accent : Theme.line,
+                                  style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+                    .background(RoundedRectangle(cornerRadius: 12)
+                        .fill(model.isDropTargeted ? Theme.accent.opacity(0.06) : Color(red: 0xF5 / 255, green: 0xF5 / 255, blue: 0xF7 / 255)))
+                VStack(spacing: 6) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 18))
+                        .foregroundColor(Theme.accent)
+                    if model.files.isEmpty {
+                        Text("把文件拖到这里")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(Theme.text)
+                        Text("或点击右侧按钮选择，可多选")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.sub)
+                    } else {
+                        Text("已选 \(model.files.count) 个文件 · \(formatBytes(model.totalBytes))")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(Theme.text)
+                        Text("可继续拖入更多文件")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.sub)
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+            .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
+                var urls: [URL] = []
+                let group = DispatchGroup()
+                for p in providers {
+                    group.enter()
+                    p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                        defer { group.leave() }
+                        if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                            urls.append(url)
+                        } else if let url = item as? URL {
+                            urls.append(url)
+                        }
+                    }
+                }
+                group.notify(queue: .main) { model.addFiles(urls) }
+                return true
+            }
+            if !model.files.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(model.files) { f in
+                        HStack(spacing: 8) {
+                            Image(systemName: f.sent ? "checkmark.circle.fill" : "doc.fill")
+                                .foregroundColor(f.sent ? Theme.success : Theme.accent)
+                            Text(f.name)
+                                .font(.system(size: 12))
+                                .foregroundColor(Theme.text)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(formatBytes(f.size))
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.sub)
+                            Button {
+                                model.files.removeAll { $0.id == f.id }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundColor(Theme.sub)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.sending)
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("选择文件…") { model.pickFiles() }
+                    .buttonStyle(.bordered)
+                    .disabled(model.sending)
+            }
+        }
+    }
+
+    // MARK: 发送 + 日志
+    private var actionArea: some View {
+        VStack(spacing: 6) {
+            if model.progressVisible {
+                ProgressView(value: model.progress)
+                    .progressViewStyle(.linear)
+                    .tint(Theme.accent)
+                    .frame(height: 4)
+                    .background(Theme.line)
+                    .cornerRadius(2)
+                Text(model.sending ? "正在发送… \(Int(model.progress * 100))%" : "完成")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.sub)
+            }
+            Button {
+                model.send()
+            } label: {
+                HStack {
+                    if model.sending {
+                        ProgressView().scaleEffect(0.7).tint(.white)
+                    } else {
+                        Image(systemName: "paperplane.fill")
+                    }
+                    Text(model.sending ? "正在发送…" : (model.files.isEmpty ? "发送到手机" : "发送到手机（\(model.files.count) 个文件）"))
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .foregroundColor(.white)
+                .background(Theme.accent)
+                .cornerRadius(9)
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.canSend)
+            .opacity(model.canSend ? 1 : 0.45)
+            .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    // MARK: 日志切换（v2.2：默认隐藏）
+    private var logToggleRow: some View {
+        HStack {
+            if !model.logLines.isEmpty {
+                Text("日志 \(model.logLines.count) 条")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.sub)
+            }
+            Spacer()
+            Button(model.showLog ? "隐藏日志" : "显示日志") {
+                withAnimation { model.showLog.toggle() }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(Theme.accent)
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var logCard: some View {
+        Card {
+            HStack {
+                Text("运行日志")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                Spacer()
+                Button(model.logExpanded ? "收起" : "展开") { withAnimation { model.logExpanded.toggle() } }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.accent)
+                Button("复制日志") { model.copyLog() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.accent)
+                    .disabled(model.logLines.isEmpty)
+                Button("清空日志") { model.clearLog() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.accent)
+                    .disabled(model.logLines.isEmpty)
+                Button("隐藏") { withAnimation { model.showLog = false } }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.accent)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(model.logLines) { line in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("[\(line.time)]")
+                                .foregroundColor(Theme.sub)
+                            Text(line.text)
+                                .foregroundColor(line.kind == .error ? Theme.danger : (line.kind == .ok ? Theme.success : Theme.text))
+                        }
+                        .font(.system(size: 11, design: .monospaced))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: model.logExpanded ? 90 : 44)
+        }
+    }
+}
+
+// MARK: - App 入口
+@main
+struct AFCFileSenderApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+        .windowStyle(.titleBar)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
+    }
+}

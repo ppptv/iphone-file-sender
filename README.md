@@ -1,0 +1,72 @@
+# iPhone文件发送器（原 AFC 文件发送器）
+
+源码仓库：https://github.com/ppptv/iphone-file-sender（公开，默认分支 main）
+
+# AFC 文件发送器 v2.0（生产版源码）
+
+确认版规格（来自预览，用户已确认“就这个版本”）：
+- 布局：卡片流 — 1 选择 iPhone / 2 发送到哪里 / 3 选择文件，全宽发送按钮，运行日志卡片在下；窗口约 760px 宽
+- 浅色：背景 #f5f5f7，卡片 #ffffff，文字 #1d1d1f，次要 #86868b，分割线 #e8e8ed
+- 主色：蓝色 #0071e3；卡片圆角 16；舒适密度（外边距 18、卡片间距 14、卡内边距 16）
+- 发送按钮全宽、高 52、圆角 13，无文件时禁用（透明度 .45）；进度条高 6，发送时才显示；日志卡片最高约 170px，带时间戳、按类型着色，有 清空日志 / 复制日志；发送完成有 toast
+- 功能与 v1.0 一致：idevice_id 枚举设备、applist 扫描 App、afcput 发送、afcclient 读取 LiveContainer 客体容器（UUID → LCContainerInfo.plist 的 appIdentifier）
+- 绝不写死设备名/UDID、App、文件、日志；全部来自真机实时读取
+
+## 构建（在 Mac 上，无需完整 Xcode，只有 Command Line Tools 即可）
+```
+cd afc-v2-build && ./build.sh
+```
+产物：`build/AFC文件发送器.app`（内含原版复用的 afcput / applist）
+
+## 文件
+- `src/App.swift` — 全部 SwiftUI 源码（单文件，Swift 5 模式，macOS 12+）
+- `src/Info.plist` — bundle id local.workbuddy.afc-file-sender，版本 2.0
+- `src/afcput` / `src/applist` — 原版 v1.0 内置 helper，原样复用
+- `icon.iconset/` — 新图标（蓝渐变 + 白文件夹 + 粗上箭头），build.sh 用 iconutil 生成 .icns
+- `build.sh` — Mac 构建脚本
+
+## v2.1 紧凑自适应（2026-12-06）
+针对“v2.0 界面太高太大，要拉很高才显示完整”重做：
+- 窗口：默认 640x480、最小 600x440，可拉大/缩小；全部内容在 ScrollView 内滚动，短屏也不用拉高窗口找发送按钮/日志
+- 自适应：宽 ≥680 时步骤 1（设备）+ 步骤 2（目的地）并排一行，步骤 3 全宽在下；宽 <680 时单列堆叠
+- 密度：外边距 18→12，卡片间距 14→10，卡内边距 16→12，卡片内 VStack 间距 12→10
+- 顶栏：图标 44→32，标题 20→16pt，副标题 12→11pt，状态胶囊同行收紧
+- 拖放区：上下内边距 18→10，图标 22→18，标题 14→13，副标题 12→11；文件行名字 13→12、大小 12→11
+- 发送按钮：高 52→40，字 15→14，圆角 13→10；进度条 6→4px
+- 日志：默认高 90（原最高 170），带 展开/收起 切换，收起约 3 行（44px）；不再把窗口顶高
+- 不变：浅色主题、主色 #0071e3、卡片圆角 16、3 个编号步骤、全部 v2.0 功能（实时扫设备/applist/afcput 发送/LiveContainer 客体发现、多文件队列、禁用态、时间戳日志、toast）
+- 构建：同 v2.0，`./build.sh`；产物 `build/AFC文件发送器.app`，版本 2.1
+
+## v2.2 最终定稿（2026-12-06，用户复制的选择）
+- 选择原文：布局=并排紧凑，外观=浅色，主色=蓝色(#0071e3)，圆角=12px，密度=舒适，日志=隐藏，编号=显示；app 名字改成 iPhone文件发送器
+- 改名：显示名/窗口标题/Bundle 名均为“iPhone文件发送器”（CFBundleName + CFBundleDisplayName），bundle id `local.workbuddy.afc-file-sender` 不变，可干净替换 v2.1；可执行文件仍为 AFCFileSender；图标不变（蓝渐变 + 白文件夹 + 粗上箭头，无文字）
+- 布局=并排紧凑：步骤 1（设备）+ 步骤 2（目的地）并排一行，步骤 3 全宽在下，然后是发送按钮；并排阈值由 680 降到 640，这样默认 640 宽窗口一打开就是并排，<640（最小 600）时单列堆叠
+- 圆角=12px：卡片 16→12，拖放区 12 不变，发送按钮 10→9
+- 密度=舒适：保持 v2.1 的外边距 12、卡片间距 10、卡内边距 12，不回退 v2.0 的 18/14/16，也不进一步收紧；省高度靠并排布局
+- 日志=隐藏：启动默认不显示日志卡片；发送按钮下方有一行小字按钮“显示日志/隐藏日志”（附日志条数），日志卡片内也有“隐藏”按钮；日志仍在后台记录，发送完成 toast 仍出现
+- 编号=显示：步骤编号 1/2/3 圆圈保留；窗口默认 640x480、最小 600x440，内容在 ScrollView 内滚动
+- 不变：浅色主题、主色 #0071e3、发送按钮全宽 40 高、无文件时禁用、进度条 4px、全部功能（实时扫设备/applist/afcput 发送/LiveContainer 客体发现、多文件拖放队列、时间戳日志）
+- 构建：同 v2.1，`./build.sh`；产物 `build/iPhone文件发送器.app`，版本 2.2
+
+## v2.3 Wi-Fi（无线）传输（2026-12-06）
+- 新功能：不用插线也能发。步骤 1 增加连接模式分段：自动 / USB / Wi-Fi（默认自动，优先 USB、无 USB 时走 Wi-Fi）；设备列表同时扫 USB（`idevice_id -l`）与网络（`idevice_id -l -n`），按 UDID 合并，同时在线算 USB；每台设备旁有 USB / Wi-Fi 徽标；选 Wi-Fi 设备时下方提示“Wi-Fi 传输较慢，请保持手机亮屏、同一 Wi-Fi，传大文件建议插线”。
+- 底层修复：原版 helper 只走 USB（`idevice_new`），对网络设备报“无法连接设备”。v2.3 把 `applist` / `afcput` 按 C 源码重建（`src/applist.c` / `src/afcput.c`，首次保留源码），用 `idevice_new_with_options(..., IDEVICE_LOOKUP_USBMUX | IDEVICE_LOOKUP_NETWORK)`；`applist <udid> [--network]`、`afcput <udid> [--network] <目标> <本地> <远端>`，另有 `--network-only`（只走网络，供测试与 Wi-Fi 模式强制走无线）。Swift 端按选中设备传参，`afcclient` 读 LiveContainer / 查看目录时加 `-n`。
+- 实测（2026-12-06，真机 Nokia 16 Pro，UDID 00008140-001259C61489801C，Wi-Fi 直连、无 USB 时）：`applist --network-only` 列出 74 个用户 App，与旧版 USB 输出集合完全一致；`afcput --network-only` 发 15 字节测试文件到媒体 `/Downloads/` 约 1.2 秒 DONE，`documents:` 发 25 字节到 Blackmagic Cam 的 Documents 约 8 秒 DONE，文件位置用 `afcclient get` 验证无误，测试文件已删干净。另有一次 `documents:` 走网络时 68 秒后报无法连接（后重试成功），疑似手机休眠/网络抖动，Wi-Fi 下请保持手机亮屏。
+- 重要发现 1：libimobiledevice 1.4.0 + iOS 26 下，服务端按 ApplicationType 过滤返回空列表（"User"/"Any"/数组均为空），v2.3 改为不带该过滤、请求全部 339 个 App 后在本地按每项 `ApplicationType == "User"` 过滤（恰为 74 项；另 31 项是 App Store、健康、地图等系统自带可删 App，ApplicationType 为 System）。
+- 重要发现 2：`afcclient -n` 建立连接很慢（实测约 35~45 秒/次），而 `afcput`/`applist` 走网络直连只需 1~8 秒。因此 Wi-Fi 下 Swift 端 `afcclient` 超时由 25 秒放宽到 90 秒；LiveContainer 客体发现（每容器 2 次 afcclient 调用）在 Wi-Fi 下会比较慢，介意的话插线用 USB。
+- 重要发现 3：house_arrest VendDocuments 返回的 AFC 根是 App 容器根，远端 "Documents/<文件>" 即容器内 Documents/<文件>（已验证），afcput 按原样写，勿去 "Documents/" 前缀。
+- 前置条件：手机与 Mac 同一 Wi-Fi；手机上开过 Wi-Fi 同步；之前至少用线连过一次、点过信任此电脑（配对）；传输时手机亮屏、别锁屏太久。大文件、LiveContainer 大包仍建议插线。
+- 限制：Wi-Fi 速度低于 USB；手机休眠、Wi-Fi 切换、路由器隔离（AP 隔离）都会断连；`afcclient` 官方把 `-n` 标注为 "not recommended"。
+- 不变：v2.2 全部定稿（并排紧凑、浅色、蓝色 #0071e3、圆角 12、密度舒适、日志默认隐藏、编号显示、窗口 640x480、发送按钮 40 高、bundle id `local.workbuddy.afc-file-sender` 不变）。
+- 构建：同 v2.1/v2.2，`./build.sh`（v2.3 起先编 C helper 再编 Swift）；产物 `build/iPhone文件发送器.app`，版本 2.3。
+- 源码包：只含 `src/App.swift`、`src/applist.c`、`src/afcput.c`、`src/Info.plist`、`build.sh`、`README.md`、`icon.iconset/`、`.gitignore`，不含编译好的 .app、二进制 helper 与旧版 zip，可直接推到上述 GitHub 仓库。
+
+## v2.3.1 对齐修复（2026-12-06，用户截图反馈“这里 ui 没对齐，不美观”）
+- 问题：640 宽窗口下步骤 1 + 步骤 2 并排时，第 2 张卡被推出窗口外，标题“发送到哪里”只剩“发送到”、分段“共享目录”被裁；设备选择器居中、红色错误提示换行别扭。
+- 根因：并排阈值 640 太低，两张卡各 `maxWidth: .infinity`，但第 2 张卡内 Picker/分段控件固有宽度大、不收缩，HStack 溢出而不是换行。
+- 修复：并排阈值 640→720，默认窗口 640×480→760×480（最小 680×440）；760 宽时每张卡 (760-24-10)/2=363，卡内 339；720 阈值处每张卡 343、卡内 319，仍够放收缩后的内容；<720 单列。两张卡等宽（minWidth: 0 + maxWidth: .infinity + layoutPriority 0）且等高顶对齐（maxHeight: .infinity）。
+- 卡内可收缩：分段控件 `.controlSize(.small)` + `fixedSize(horizontal: false)`；所有菜单 Picker 左对齐（`frame(maxWidth: .infinity, alignment: .leading)`）、长 App 名中间截断（`lineLimit(1)` + `truncationMode(.middle)`）；徽标与“刷新”按钮 `.fixedSize()` 不被压缩；扫描按钮文案缩短为“扫描 App 共享目录”；目录 TextField `minWidth: 0`。
+- 错误提示：11pt、左对齐、带警告图标、按内容换行；Wi-Fi 模式下无网络设备、但 USB 已连接时，另起一行提示“USB 已连接，可切回「自动 / USB」先用线传。”（不把 USB 设备冒充成 Wi-Fi 设备）。“重新扫描”本来就同时重跑 `idevice_id -l` 与 `-l -n`。
+- Wi-Fi 识别说明：系统层面 Wi-Fi 本来就能识别（`idevice_id -l -n` 有 Network 项），但网络广播不稳定——v2.3 构建期间手机曾一度从 USB 和网络列表同时消失，几分钟后只回 USB、无 Network 项；截图当时用户选了 Wi-Fi 模式（只过滤网络设备），网络项正好没了，所以显示“未发现设备”，而 USB 明明插着。v2.3.1 的提示就是针对这种情况。
+- 不变：v2.3 全部功能与定稿（Wi-Fi 传输、并排紧凑、浅色、蓝色 #0071e3、圆角 12、密度舒适、日志默认隐藏、编号显示、发送按钮 40 高）。
+- 构建：同 v2.3，`./build.sh`；产物 `build/iPhone文件发送器.app`，版本 2.3.1。

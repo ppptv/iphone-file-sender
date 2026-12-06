@@ -1,7 +1,7 @@
 #!/bin/zsh
-# 在 Mac 上构建 iPhone文件发送器 v2.3.2（无 Xcode，只有 Command Line Tools）
+# 在 Mac 上构建 iPhone文件发送器 v2.3.3（无 Xcode，只有 Command Line Tools）
 # 用法：在 Mac 上 cd 到本目录后 ./build.sh
-# v2.3：先用 clang 编出网络版 applist / afcput（src/*.c），再编 SwiftUI 主程序
+# v2.3.3：新增 afcls / afcget / afcrm（浏览/提取/删除）三个 C helper；其余同 v2.3.2
 set -e
 export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 cd "$(dirname "$0")"
@@ -11,12 +11,11 @@ rm -rf build
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "== helpers (C 源码现编，支持 --network) =="
-clang -O2 -arch arm64 -I/opt/homebrew/include src/applist.c -o "$APP/Contents/MacOS/applist" \
-  -L/opt/homebrew/opt/libimobiledevice/lib -L/opt/homebrew/opt/libplist/lib \
-  -limobiledevice-1.0 -lplist-2.0
-clang -O2 -arch arm64 -I/opt/homebrew/include src/afcput.c -o "$APP/Contents/MacOS/afcput" \
-  -L/opt/homebrew/opt/libimobiledevice/lib -L/opt/homebrew/opt/libplist/lib \
-  -limobiledevice-1.0 -lplist-2.0
+for helper in applist afcput afcls afcget afcrm; do
+  clang -O2 -arch arm64 -I/opt/homebrew/include src/$helper.c -o "$APP/Contents/MacOS/$helper" \
+    -L/opt/homebrew/opt/libimobiledevice/lib -L/opt/homebrew/opt/libplist/lib \
+    -limobiledevice-1.0 -lplist-2.0
+done
 chmod +x "$APP/Contents/MacOS/"*
 
 echo "== swiftc =="
@@ -32,8 +31,9 @@ cp src/Info.plist "$APP/Contents/Info.plist"
 
 echo "== codesign (ad-hoc) =="
 codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/AFCFileSender"
-codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/afcput"
-codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/applist"
+for helper in afcput applist afcls afcget afcrm; do
+  codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/$helper"
+done
 codesign --force --sign - --timestamp=none "$APP"
 
 echo "== verify =="

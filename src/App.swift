@@ -1,4 +1,10 @@
-// iPhone文件发送器 v2.3.2 — SwiftUI, macOS 12+, Swift 5 mode
+// iPhone文件发送器 v2.3.3 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.3 手机文件浏览/提取/删除：新增 afcls（列目录）/ afcget（提取到 Mac）/
+// afcrm（三目标版）三个 C helper，全部走 Process 参数数组（无 shell），
+// 中文文件名不经过 shell 不会乱码；App 里新增“手机文件”区：刷新列出当前
+// 目的目录，每行可提取（存到 Mac ~/Downloads，默认原文件名）或删除
+// （NSAlert 确认，删后刷新列表）。其余保持 v2.3.2：深色语义色、外观切换、
+// 并排紧凑 760×480、Wi-Fi 自动/USB/Wi-Fi、日志默认隐藏。
 // v2.3.2 深色模式修复：v2.3.1 的 Theme 只写死浅色（#f5f5f7 底/白卡/#1d1d1f 字），
 // macOS 深色下系统控件（分段、菜单 Picker、标题栏）按深色渲染，浅色卡片 +
 // 深色控件冲突，未选中的分段、App 菜单等看不见。改动：Theme 全部改成语义色
@@ -88,6 +94,13 @@ struct GuestContainer: Identifiable, Hashable {
     var sublabel: String { String(uuid.prefix(8)) + "…" + String(uuid.suffix(4)) }
 }
 
+struct RemoteFile: Identifiable, Hashable {
+    let name: String
+    let size: Int64
+    let isDir: Bool
+    var id: String { name }
+}
+
 struct QueuedFile: Identifiable, Hashable {
     let id = UUID()
     let url: URL
@@ -111,6 +124,17 @@ enum Target: String, CaseIterable, Identifiable {
     case appDocuments = "App 共享目录"
     case appContainer = "App 容器"
     case liveContainer = "LiveContainer"
+    var id: String { rawValue }
+}
+
+/// v2.3.3 浏览范围：与发送目标相互独立，可浏览全部已开启文件共享的 App，
+/// 而不只限于步骤 2 里选中的那一个。未开启文件共享的 App 不在此列
+/// （iOS 沙盒不允许，见 browseCard 下方的说明）。
+enum BrowseScope: String, CaseIterable, Identifiable {
+    case media = "共享目录 /Downloads"
+    case appDocuments = "App 共享目录"
+    case appContainer = "App 容器"
+    case liveContainer = "LiveContainer 客体"
     var id: String { rawValue }
 }
 
@@ -199,6 +223,46 @@ final class SenderModel: ObservableObject {
 
     @Published var logLines: [LogLine] = []
 
+    // MARK: 手机文件浏览（v2.3.3）
+    @Published var remoteFiles: [RemoteFile] = []
+    @Published var browsing = false
+    @Published var browsedOnce = false
+    @Published var extractingFile: String? = nil
+    @Published var deletingFile: String? = nil
+    // 浏览范围独立于步骤 2 的发送目标：可切到任意已共享 App
+    @Published var browseScope: BrowseScope = .media
+    @Published var browseAppID: String? = nil
+    @Published var browseGuestUUID: String? = nil
+
+    var browseApp: SharedAppInfo? { sharedApps.first { $0.bundleID == browseAppID } }
+    var browseGuest: GuestContainer? { lcGuests.first { $0.uuid == browseGuestUUID } }
+    func browseTargetArg() -> String {
+        switch browseScope {
+        case .media: return "-"
+        case .appDocuments: return "documents:\(browseAppID ?? "")"
+        case .appContainer: return "container:\(browseAppID ?? "")"
+        case .liveContainer: return "container:\(lcHostID ?? "")"
+        }
+    }
+    func browseDir() -> String {
+        switch browseScope {
+        case .media: return "/Downloads"
+        case .appDocuments: return "Documents"
+        case .appContainer: return "/"
+        case .liveContainer:
+            if let g = browseGuest { return "Documents/Data/Application/\(g.uuid)/Documents" }
+            return "Documents/Data/Application/"
+        }
+    }
+    func browseLabel() -> String {
+        switch browseScope {
+        case .media: return "共享目录 /Downloads"
+        case .appDocuments: return "“\(browseApp?.name ?? browseAppID ?? "未选 App")”的 Documents"
+        case .appContainer: return "“\(browseApp?.name ?? browseAppID ?? "未选 App")”的容器根目录"
+        case .liveContainer: return "客体“\(browseGuest?.displayName ?? browseGuestUUID ?? "未选容器")”的 Documents"
+        }
+    }
+
     var selectedDevice: Device? { devices.first { $0.udid == selectedUDID } }
     /// 当前选中设备是否走无线：网络设备，或连接模式强制 Wi-Fi 时
     var useNetwork: Bool {
@@ -224,7 +288,7 @@ final class SenderModel: ObservableObject {
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
     init() {
-        log("iPhone文件发送器 v2.3.2 已启动", kind: .info)
+        log("iPhone文件发送器 v2.3.3 已启动", kind: .info)
         log("请连接 iPhone（USB 或同一 Wi-Fi）并解锁、信任此电脑", kind: .info)
     }
 
@@ -367,6 +431,10 @@ final class SenderModel: ObservableObject {
                 if self.sharedAppID == nil || !sharing.contains(where: { $0.bundleID == self.sharedAppID }) {
                     self.sharedAppID = sharing.first?.bundleID
                 }
+                // v2.3.3：浏览范围默认跟第一个可共享 App，之后用户可在“手机文件”里切到任意一个
+                if self.browseAppID == nil || !sharing.contains(where: { $0.bundleID == self.browseAppID }) {
+                    self.browseAppID = sharing.first?.bundleID
+                }
                 if self.lcHostID == nil || !self.lcHosts.contains(where: { $0.bundleID == self.lcHostID }) {
                     self.lcHostID = self.lcHosts.first?.bundleID
                 }
@@ -486,6 +554,10 @@ final class SenderModel: ObservableObject {
                     if self.lcGuestUUID == nil || !guests.contains(where: { $0.uuid == self.lcGuestUUID }) {
                         self.lcGuestUUID = guests.first?.uuid
                     }
+                    // v2.3.3：浏览范围的客体默认跟第一个容器
+                    if self.browseGuestUUID == nil || !guests.contains(where: { $0.uuid == self.browseGuestUUID }) {
+                        self.browseGuestUUID = guests.first?.uuid
+                    }
                     if self.target == .liveContainer { self.applyDefaultDestDir() }
                 }
             }
@@ -522,6 +594,201 @@ final class SenderModel: ObservableObject {
                     self.log("目录 \(self.destDir)（\(items.count) 项）：", kind: .ok)
                     for it in items.prefix(40) { self.log("  \(it)") }
                     if items.count > 40 { self.log("  …还有 \(items.count - 40) 项") }
+                }
+            }
+        }
+    }
+
+    // MARK: 手机文件浏览 / 提取 / 删除（v2.3.3）
+    /// 通用 helper 调用：Process 参数数组，无 shell，中文文件名不乱码。
+    /// 返回 (stdout+stderr 合并文本, 退出码)。
+    private func runHelper(_ helper: String, args: [String]) -> (String, Int32) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: helper)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return ("启动失败：\(error.localizedDescription)", -1) }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (String(data: data, encoding: .utf8) ?? "", p.terminationStatus)
+    }
+
+    func browseRemotePath(for file: RemoteFile) -> String {
+        let dir = browseDir()
+        if dir.hasSuffix("/") { return dir + file.name }
+        return dir + "/" + file.name
+    }
+
+    /// 列出当前浏览范围的目录（afcls）。浏览范围独立于步骤 2，可切到
+    /// 任意已开启文件共享的 App；未开启共享的 App 不在列表里。
+    func browseDirectory() {
+        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+        switch browseScope {
+        case .appDocuments, .appContainer:
+            guard browseAppID != nil else { log("请先扫描 App 并在“手机文件”里选择一个 App", kind: .error); return }
+        case .liveContainer:
+            guard lcHostID != nil, browseGuestUUID != nil else { log("请先在步骤 2 读取 LiveContainer 容器，再在“手机文件”里选择客体", kind: .error); return }
+        case .media: break
+        }
+        guard !browsing else { return }
+        browsing = true
+        let targetArg = browseTargetArg()
+        let dir = browseDir()
+        let label = browseLabel()
+        let netFlag = helperNetworkFlag
+        let wifiSuffix = useNetwork ? "（Wi-Fi）" : ""
+        log("正在浏览手机：\(label)\(wifiSuffix)…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let afcls = bundledHelper("afcls")
+            var args = [udid]
+            if let f = netFlag { args.append(f) }
+            args += [targetArg, dir]
+            let (out, code) = self.runHelper(afcls, args: args)
+            var files: [RemoteFile] = []
+            if code == 0 {
+                for line in out.split(separator: "\n") {
+                    let parts = line.split(separator: "\t", maxSplits: 2).map(String.init)
+                    guard parts.count == 3 else { continue }
+                    let size = Int64(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                    let isDir = parts[2].trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+                    files.append(RemoteFile(name: parts[0], size: size, isDir: isDir))
+                }
+                // 文件夹在前，文件在后，各按名字排序
+                files.sort {
+                    if $0.isDir != $1.isDir { return $0.isDir && !$1.isDir }
+                    return $0.name.localizedCompare($1.name) == .orderedAscending
+                }
+            }
+            DispatchQueue.main.async {
+                self.browsing = false
+                self.browsedOnce = true
+                if code != 0 {
+                    self.remoteFiles = []
+                    let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                    self.log("浏览失败：\(msg)", kind: .error)
+                    return
+                }
+                self.remoteFiles = files
+                if files.isEmpty {
+                    self.log("目录为空：\(label)", kind: .info)
+                } else {
+                    self.log("已列出 \(files.count) 项：\(label)", kind: .ok)
+                }
+            }
+        }
+    }
+
+    /// 提取一个文件到 Mac（afcget）。保存面板在主线程弹出，默认 ~/Downloads、原文件名。
+    func extractFile(_ file: RemoteFile) {
+        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+        guard !file.isDir else { log("文件夹暂不支持整包提取，请先进入该文件夹再提取里面的文件", kind: .error); return }
+        guard extractingFile == nil else { return }
+        let panel = NSSavePanel()
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        panel.nameFieldStringValue = file.name
+        panel.canCreateDirectories = true
+        panel.title = "提取到 Mac"
+        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        let remote = browseRemotePath(for: file)
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        let localPath = destURL.path
+        let total = file.size
+        extractingFile = file.name
+        progressVisible = true
+        progress = 0
+        log("正在提取：\(file.name)（\(formatBytes(total))）→ \(localPath)\(useNetwork ? "（Wi-Fi）" : "")…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let afcget = bundledHelper("afcget")
+            var args = [udid]
+            if let f = netFlag { args.append(f) }
+            args += [targetArg, remote, localPath]
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: afcget)
+            p.arguments = args
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            var output = ""
+            var sawDone = false
+            let handle = pipe.fileHandleForReading
+            handle.readabilityHandler = { h in
+                let data = h.availableData
+                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                output += chunk
+                for line in chunk.split(separator: "\n") {
+                    let parts = line.split(separator: " ")
+                    if parts.count == 3 && parts[0] == "PROGRESS",
+                       let got = Int64(parts[1]), let tot = Int64(parts[2]), tot > 0 {
+                        DispatchQueue.main.async { self.progress = min(max(Double(got) / Double(tot), 0), 1) }
+                    }
+                    if line.hasPrefix("DONE") { sawDone = true }
+                }
+            }
+            do { try p.run() } catch {
+                DispatchQueue.main.async {
+                    self.extractingFile = nil
+                    self.progressVisible = false
+                    self.log("启动提取组件失败：\(error.localizedDescription)", kind: .error)
+                }
+                return
+            }
+            p.waitUntilExit()
+            handle.readabilityHandler = nil
+            let rest = handle.readDataToEndOfFile()
+            if let tail = String(data: rest, encoding: .utf8), !tail.isEmpty { output += tail }
+            let ok = p.terminationStatus == 0 && sawDone
+            let localSize = (try? FileManager.default.attributesOfItem(atPath: localPath)[.size] as? Int64) ?? -1
+            DispatchQueue.main.async {
+                self.extractingFile = nil
+                self.progressVisible = false
+                self.progress = ok ? 1 : self.progress
+                if ok && (total <= 0 || localSize == total) {
+                    self.log("已提取到 Mac：\(localPath)（\(formatBytes(localSize))）", kind: .ok)
+                    self.showToast("已提取：\(file.name)")
+                } else if ok {
+                    self.log("提取完成但大小不符：本地 \(formatBytes(localSize))，手机 \(formatBytes(total))，请核对文件", kind: .error)
+                } else {
+                    let msg = output.split(separator: "\n").last.map(String.init) ?? "退出码 \(p.terminationStatus)"
+                    self.log("提取失败：\(msg)", kind: .error)
+                }
+            }
+        }
+    }
+
+    /// 删除一个手机文件（afcrm），先 NSAlert 确认，删后刷新列表。
+    func deleteRemoteFile(_ file: RemoteFile) {
+        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
+        guard deletingFile == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "确定删除“\(file.name)”吗？"
+        alert.informativeText = "将从手机的 \(browseLabel()) 里永久删除，此操作无法恢复。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "删除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let remote = browseRemotePath(for: file)
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        deletingFile = file.name
+        log("正在删除手机文件：\(file.name)…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let afcrm = bundledHelper("afcrm")
+            var args = [udid]
+            if let f = netFlag { args.append(f) }
+            args += [targetArg, remote]
+            let (out, code) = self.runHelper(afcrm, args: args)
+            DispatchQueue.main.async {
+                self.deletingFile = nil
+                if code == 0 {
+                    self.log("已删除：\(file.name)", kind: .ok)
+                    self.showToast("已删除：\(file.name)")
+                    self.browseDirectory()
+                } else {
+                    let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                    self.log("删除失败：\(msg)", kind: .error)
                 }
             }
         }
@@ -717,6 +984,7 @@ struct ContentView: View {
                         }
                         fileCard
                         actionArea
+                        browseCard
                         logToggleRow
                         if model.showLog { logCard }
                     }
@@ -1190,6 +1458,176 @@ struct ContentView: View {
             .disabled(!model.canSend)
             .opacity(model.canSend ? 1 : 0.45)
             .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    // MARK: 手机文件浏览 / 提取 / 删除（v2.3.3）
+    private var browseCard: some View {
+        Card {
+            HStack(spacing: 6) {
+                Image(systemName: "folder.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(Theme.accent)
+                Text("手机文件")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.text)
+                Text("浏览 · 提取到 Mac · 删除")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.sub)
+                Spacer()
+                Button(model.browsing ? "浏览中…" : "刷新") {
+                    model.browseDirectory()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(model.browsing || model.selectedDevice == nil)
+            }
+            // 浏览范围：全部已开启文件共享的 App，不只限于步骤 2 选中的那一个
+            HStack(spacing: 8) {
+                Text("位置")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Theme.text)
+                    .fixedSize()
+                Picker("", selection: $model.browseScope) {
+                    ForEach(BrowseScope.allCases) { s in Text(s.rawValue).tag(s) }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .onChange(of: model.browseScope) { _ in
+                    model.remoteFiles = []
+                    model.browsedOnce = false
+                }
+            }
+            if model.browseScope == .appDocuments || model.browseScope == .appContainer {
+                HStack(spacing: 8) {
+                    Text("App")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Theme.text)
+                        .fixedSize()
+                    Picker("", selection: $model.browseAppID) {
+                        if model.sharedApps.isEmpty {
+                            Text(model.scannedOnce ? "没有可共享的 App" : "请先在步骤 2 点“扫描 App 共享目录”").tag(String?.none)
+                        } else {
+                            ForEach(model.sharedApps) { a in
+                                Text(a.label)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .tag(String?.some(a.bundleID))
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .disabled(model.sharedApps.isEmpty)
+                    .onChange(of: model.browseAppID) { _ in
+                        model.remoteFiles = []
+                        model.browsedOnce = false
+                    }
+                    Button("扫描 App") { model.scanApps() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(model.scanningApps || model.selectedDevice == nil)
+                }
+                if model.scannedOnce {
+                    Text("已扫描到 \(model.sharedApps.count) 个开启了文件共享的 App，都可以在这里浏览、提取、删除。")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if model.browseScope == .liveContainer {
+                HStack(spacing: 8) {
+                    Text("容器")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(Theme.text)
+                        .fixedSize()
+                    Picker("", selection: $model.browseGuestUUID) {
+                        if model.lcGuests.isEmpty {
+                            Text("请先在步骤 2 点“读取容器”").tag(String?.none)
+                        } else {
+                            ForEach(model.lcGuests) { g in
+                                Text("\(g.displayName)（\(g.sublabel)）")
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .tag(String?.some(g.uuid))
+                            }
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .disabled(model.lcGuests.isEmpty)
+                    .onChange(of: model.browseGuestUUID) { _ in
+                        model.remoteFiles = []
+                        model.browsedOnce = false
+                    }
+                }
+            }
+            Text("当前：\(model.browseLabel())")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(Theme.sub)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.browsing {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.7)
+                    Text("正在读取手机目录…")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.sub)
+                }
+            } else if model.remoteFiles.isEmpty {
+                Text(model.browsedOnce ? "这个目录是空的。" : "点右上角“刷新”，列出这个目录里的文件；每行可以提取到 Mac，也可以删除。")
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.sub)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(model.remoteFiles) { f in
+                        HStack(spacing: 8) {
+                            Image(systemName: f.isDir ? "folder.fill" : "doc.fill")
+                                .foregroundColor(f.isDir ? Theme.accent : Theme.sub)
+                            Text(f.name)
+                                .font(.system(size: 12))
+                                .foregroundColor(Theme.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Text(f.isDir ? "文件夹" : formatBytes(f.size))
+                                .font(.system(size: 11))
+                                .foregroundColor(Theme.sub)
+                                .fixedSize()
+                            Button("提取") { model.extractFile(f) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .disabled(f.isDir || model.extractingFile != nil)
+                            Button("删除") { model.deleteRemoteFile(f) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
+                                .foregroundColor(Theme.danger)
+                                .disabled(model.deletingFile != nil)
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                }
+            }
+            // 限制说明：未开启文件共享的 App 无法浏览（iOS 沙盒，无公开接口）
+            Text("注意：只有开启了文件共享的 App 才能在这里浏览和提取。没开共享的 App，手机系统不让任何 App（包括本发送器）读它的数据，这是 iOS 的限制，不是发送器漏了它。想取没开共享的 App 的数据，只能走 Mac 上 Finder / iTunes 备份里找（备份的 Manifest.db），那是另一套办法，本 App 不做。")
+                .font(.system(size: 11))
+                .foregroundColor(Theme.sub)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

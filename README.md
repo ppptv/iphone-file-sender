@@ -80,3 +80,16 @@ cd afc-v2-build && ./build.sh
 - 验证（Mac mini）：构建一次通过，codesign 通过；浅色启动存活；系统切深色后重启动存活；系统浅色 + 手动写 `appearanceMode=深色` 重启动存活；随后已恢复系统浅色 + 外观跟随系统并重启动。SSH 截屏已知失败（could not create image from display），界面渲染未目视核对，请用户在深色、浅色下各看一眼分段、菜单与标题栏。
 - 不变：v2.3.1 全部功能与定稿（Wi-Fi 传输、并排紧凑 760×480、圆角 12、密度舒适、日志默认隐藏、编号显示、发送按钮 40 高）。
 - 构建：同 v2.3，`./build.sh`；产物 `build/iPhone文件发送器.app`，版本 2.3.2。
+
+## v2.3.3 手机文件浏览 / 提取 / 删除（2026-12-06，用户要求“增加提取删除和提取这些共享文件夹数据的功能”，后追问“能不能提取任意 App 的数据”）
+- 新功能：发送按钮下方新增“手机文件”区。点“刷新”列出当前浏览位置里的文件（名字 + 大小，文件夹在前），每行有“提取”和“删除”两个按钮。提取：弹保存面板，默认存到 Mac 的 ~/Downloads、文件名不变，afcget 传回 Mac，进度条显示进度，完成后核对本地文件大小并在日志里写明本地路径；删除：先弹 NSAlert 确认（写明文件名与位置，提示无法恢复），确认后 afcrm 删除，删完自动刷新列表。
+- 浏览范围：独立于步骤 2 的发送目标。位置菜单有四档——共享目录 /Downloads、App 共享目录、App 容器、LiveContainer 客体。App 两档里的 App 选择器列出的是扫描到的全部已开启文件共享的 App（applist 的 fileSharingFlag=1，扫描后按名字排序），不是只限步骤 2 选中的那一个；切 App 后点刷新即可浏览它的 Documents（或容器根目录）。LiveContainer 客体档沿用步骤 2 的“读取容器”结果，可切到任意客体容器的 Documents。
+- 新增 helper（src/，与 afcput 同一套连接逻辑，均支持 --network / --network-only）：
+  - `afcls <udid> [--network] <documents:<id>|container:<id>|-> <remoteDir>`：列目录，每行 `名字<TAB>大小<TAB>是否文件夹`，用 afc_read_directory + afc_get_file_info（st_size / st_ifmt）。
+  - `afcget <udid> [--network] <documents:<id>|container:<id>|-> <远端路径> <本地路径>`：下载单个文件，输出 PROGRESS / DONE（与 afcput 同形）。
+  - `afcrm <udid> [--network] <documents:<id>|container:<id>|-> <远端路径>`：删除（afc_remove_path）。v2.3.2 的媒体版 afcrm（只走 com.apple.afc、路径从文件读）已升级为三目标版；旧的三参数形式 `afcrm <udid> <pathfile>` 仍兼容。
+- 中文文件名：全部 helper 调用都走 Swift Process 参数数组，不经过 shell；删除不再走 afcclient 的交互式 rm。教训（2026-12-06 真机验证）：afcclient 的 `rm /Downloads/巫师3-狂猎-重制版-中文版-v1.0.ipa` 会把中文名认成“3----v1.0.ipa”报 Not found；改用 afcrm（UTF-8 路径）后一次删掉，afcclient ls 复查确认已消失。
+- 限制（App 内与此处都如实写明）：只有开启了文件共享的 App 才能在这里浏览和提取。没开共享的 App，iOS 沙盒不让任何 App（包括本发送器）读它的数据，这是 iOS 的限制，不是发送器漏了它；本版不做任何绕过 house_arrest / 沙盒的尝试（非越狱机上没有公开接口，做不成，硬试只会失败）。
+- 没开共享的 App 的数据的另一条合法路（仅说明，本版不做）：Mac 上 Finder / iTunes 的整机备份里有各 App 的数据，备份文件夹里的 Manifest.db 可按 AppDomain 查到每个 App 的文件清单，再把备份里的散列文件拷出来改回原名。这是 Mac 端的备份解析工作流，与本发送器在手机上走 AFC 不是一回事，本版不内置备份解析器；如需这条路，以后单独立项、真机备份上验证后再做。
+- 不变：v2.3.2 全部功能与定稿（深色语义色、外观切换、Wi-Fi 传输、并排紧凑 760×480、圆角 12、密度舒适、日志默认隐藏、编号显示、发送按钮 40 高）。构建：`./build.sh` 现编 5 个 helper（applist / afcput / afcls / afcget / afcrm）并逐个 codesign；产物 `build/iPhone文件发送器.app`，版本 2.3.3。
+- 构建中修掉的一个真 bug：`afc_get_file_info` 的签名是 `char ***`（返回 “键、值、键、值 … NULL” 的字符串数组），不是 plist dict；初版 afcls/afcget 按 plist 读，全部大小读成 0 且随机崩溃（Mac 上留了 afcls/afcget 的崩溃报告，21:32）。已改成按字符串数组解析，复测 20/20 通过。另注意 LiveContainer 宿主 Bundle ID 带团队后缀（本机为 `com.kdt.livecontainer.SBZAVA97ZG`），house_arrest 必须传完整 ID，App 里扫描到的就是完整 ID，不用手动拼。

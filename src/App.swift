@@ -1,4 +1,10 @@
-// iPhone文件发送器 v2.3.1 — SwiftUI, macOS 12+, Swift 5 mode
+// iPhone文件发送器 v2.3.2 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.2 深色模式修复：v2.3.1 的 Theme 只写死浅色（#f5f5f7 底/白卡/#1d1d1f 字），
+// macOS 深色下系统控件（分段、菜单 Picker、标题栏）按深色渲染，浅色卡片 +
+// 深色控件冲突，未选中的分段、App 菜单等看不见。改动：Theme 全部改成语义色
+// （NSColor.windowBackgroundColor / controlBackgroundColor / labelColor /
+// secondaryLabelColor / separatorColor / systemGreen / systemRed），跟随系统；
+// 顶栏加 外观 切换（跟随系统/浅色/深色，@AppStorage 持久化，preferredColorScheme 生效）。
 // v2.3.1 对齐修复：并排卡片在 640 宽窗口下溢出（第 2 张卡被推出
 // 窗口外、标题被裁）。改动：并排阈值 640→720，默认窗口 640×480→
 // 760×480（最小 680×440），两张卡等宽且等高顶对齐，卡内 Picker /
@@ -15,15 +21,35 @@ import AppKit
 import UniformTypeIdentifiers
 
 // MARK: - 主题（确认版）
+// MARK: - 主题（v2.3.2：全部语义色，跟随系统深色/浅色；不再写死浅色值）
+// bg = 系统窗口底色（浅色约 #ECECEC，深色约 #323232）；card = 系统控件底色
+// （浅色近白、深色深灰），与 bg 在两模式下都区分；text/sub/line 用 label /
+// secondaryLabel / separator 语义色；success/danger 用 systemGreen/systemRed，
+// 深色下系统会自动提亮；accent 保持 #0071e3（两模式下白字都可读）。
 enum Theme {
-    static let bg = Color(red: 0xF5 / 255, green: 0xF5 / 255, blue: 0xF7 / 255)
-    static let card = Color.white
-    static let text = Color(red: 0x1D / 255, green: 0x1D / 255, blue: 0x1F / 255)
-    static let sub = Color(red: 0x86 / 255, green: 0x86 / 255, blue: 0x8B / 255)
-    static let line = Color(red: 0xE8 / 255, green: 0xE8 / 255, blue: 0xED / 255)
+    static let bg = Color(nsColor: .windowBackgroundColor)
+    static let card = Color(nsColor: .controlBackgroundColor)
+    static let text = Color(nsColor: .labelColor)
+    static let sub = Color(nsColor: .secondaryLabelColor)
+    static let line = Color(nsColor: .separatorColor)
     static let accent = Color(red: 0x00 / 255, green: 0x71 / 255, blue: 0xE3 / 255)
-    static let success = Color(red: 0x1E / 255, green: 0x9E / 255, blue: 0x4A / 255)
-    static let danger = Color(red: 0xD7 / 255, green: 0x2B / 255, blue: 0x1E / 255)
+    static let success = Color(nsColor: .systemGreen)
+    static let danger = Color(nsColor: .systemRed)
+}
+
+// MARK: - 外观模式（v2.3.2：跟随系统 / 浅色 / 深色，@AppStorage 持久化）
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case system = "跟随系统"
+    case light = "浅色"
+    case dark = "深色"
+    var id: String { rawValue }
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
 }
 
 // MARK: - 数据模型
@@ -198,7 +224,7 @@ final class SenderModel: ObservableObject {
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
     init() {
-        log("iPhone文件发送器 v2.3.1 已启动", kind: .info)
+        log("iPhone文件发送器 v2.3.2 已启动", kind: .info)
         log("请连接 iPhone（USB 或同一 Wi-Fi）并解锁、信任此电脑", kind: .info)
     }
 
@@ -645,6 +671,7 @@ struct Card<Content: View>: View {
             .padding(12)
             .background(Theme.card)
             .cornerRadius(12)
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line.opacity(0.6), lineWidth: 0.5))
             .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 2)
     }
 }
@@ -666,6 +693,8 @@ struct SectionTitle: View {
 // MARK: - ContentView（v2.2 并排紧凑，日志默认隐藏）
 struct ContentView: View {
     @StateObject private var model = SenderModel()
+    @AppStorage("appearanceMode") private var appearanceRaw = AppearanceMode.system.rawValue
+    private var appearance: AppearanceMode { AppearanceMode(rawValue: appearanceRaw) ?? .system }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -699,16 +728,17 @@ struct ContentView: View {
             if let toast = model.toast {
                 Text(toast)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.white)
+                    .foregroundColor(Color(nsColor: .windowBackgroundColor))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.82))
+                    .background(Color(nsColor: .labelColor).opacity(0.9))
                     .cornerRadius(20)
                     .padding(.bottom, 12)
                     .transition(.opacity)
             }
         }
         .frame(minWidth: 680, minHeight: 440)
+        .preferredColorScheme(appearance.scheme)
         .onAppear {
             model.refreshDevices()
             // 默认窗口 760x480（v2.3.1：640→760；760 宽时每张卡 (760-24-10)/2=363，卡内 339，留有余量），最小 680x440
@@ -750,6 +780,15 @@ struct ContentView: View {
                     .foregroundColor(Theme.sub)
             }
             Spacer()
+            // v2.3.2 外观切换：跟随系统 / 浅色 / 深色（@AppStorage 持久化）
+            Picker("", selection: $appearanceRaw) {
+                ForEach(AppearanceMode.allCases) { m in Text(m.rawValue).tag(m.rawValue) }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .fixedSize()
+            .help("外观：跟随系统 / 浅色 / 深色")
             if let dev = model.selectedDevice {
                 Label(dev.name, systemImage: "iphone")
                     .font(.system(size: 11, weight: .medium))
@@ -1039,7 +1078,7 @@ struct ContentView: View {
                     .strokeBorder(model.isDropTargeted ? Theme.accent : Theme.line,
                                   style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
                     .background(RoundedRectangle(cornerRadius: 12)
-                        .fill(model.isDropTargeted ? Theme.accent.opacity(0.06) : Color(red: 0xF5 / 255, green: 0xF5 / 255, blue: 0xF7 / 255)))
+                        .fill(model.isDropTargeted ? Theme.accent.opacity(0.06) : Theme.bg))
                 VStack(spacing: 6) {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 18))

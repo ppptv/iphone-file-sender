@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 在 Mac 上构建 iPhone文件发送器 v2.3.1（无 Xcode，只有 Command Line Tools）
+# 在 Mac 上构建 iPhone文件发送器 v2.3.2（无 Xcode，只有 Command Line Tools）
 # 用法：在 Mac 上 cd 到本目录后 ./build.sh
 # v2.3：先用 clang 编出网络版 applist / afcput（src/*.c），再编 SwiftUI 主程序
 set -e

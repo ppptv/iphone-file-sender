@@ -70,3 +70,13 @@ cd afc-v2-build && ./build.sh
 - Wi-Fi 识别说明：系统层面 Wi-Fi 本来就能识别（`idevice_id -l -n` 有 Network 项），但网络广播不稳定——v2.3 构建期间手机曾一度从 USB 和网络列表同时消失，几分钟后只回 USB、无 Network 项；截图当时用户选了 Wi-Fi 模式（只过滤网络设备），网络项正好没了，所以显示“未发现设备”，而 USB 明明插着。v2.3.1 的提示就是针对这种情况。
 - 不变：v2.3 全部功能与定稿（Wi-Fi 传输、并排紧凑、浅色、蓝色 #0071e3、圆角 12、密度舒适、日志默认隐藏、编号显示、发送按钮 40 高）。
 - 构建：同 v2.3，`./build.sh`；产物 `build/iPhone文件发送器.app`，版本 2.3.1。
+
+## v2.3.2 深色模式修复（2026-12-06，用户截图反馈“暗色模式，不会变色，部分菜单也看不到”）
+- 问题：macOS 深色下 App 完全不变色，还是浅色卡片；标题栏文字发白看不清；步骤 1 分段 自动/USB/Wi-Fi 只剩选中的蓝色 pill、未选中的两段看不见；步骤 2 分段“App 共享目录”同样只剩选中项；步骤 2 的 App 选择器整个看不见。
+- 根因：`Theme` 只写死浅色值（底 #f5f5f7、白卡、字 #1d1d1f、次 #86868b、线 #e8e8ed），而 macOS 深色下窗口 chrome 与 SwiftUI 的分段/Menu Picker 按深色渲染，浅色卡片 + 深色控件冲突，未选中分段、菜单 Picker 变成浅字浅底/深字深底而消失。
+- 修复：Theme 全部改成语义色——底 `NSColor.windowBackgroundColor`、卡片 `NSColor.controlBackgroundColor`（两模式下都与底色区分）、字 `labelColor`、次 `secondaryLabelColor`、线 `separatorColor`、成功/危险 `systemGreen`/`systemRed`（深色下系统自动提亮）；主色保持 #0071e3。卡片另加 0.5pt 分隔线描边（深色下阴影几乎看不见，描边保证卡片边界）。拖放区底色由写死的 #f5f5f7 改为语义底色；toast 改成 labelColor 底 + windowBackgroundColor 字（浅色黑底白字、深色白底黑字）。
+- 代码审计：修完后 `Color(red:` 只剩主色 #0071e3 与顶栏蓝渐变（#0A84FF→#0057D9，同属主色系）；`Color.white` 填充 0 处；`.foregroundColor(.white)` 只剩 3 处，且都在蓝色底上（步骤圆圈、顶栏图标、发送按钮白字）。
+- 外观切换：顶栏设备状态旁新增 外观 菜单（跟随系统 / 浅色 / 深色），`@AppStorage("appearanceMode")` 持久化，根视图 `.preferredColorScheme(...)` 生效（跟随系统 = nil）。默认跟随系统。
+- 验证（Mac mini）：构建一次通过，codesign 通过；浅色启动存活；系统切深色后重启动存活；系统浅色 + 手动写 `appearanceMode=深色` 重启动存活；随后已恢复系统浅色 + 外观跟随系统并重启动。SSH 截屏已知失败（could not create image from display），界面渲染未目视核对，请用户在深色、浅色下各看一眼分段、菜单与标题栏。
+- 不变：v2.3.1 全部功能与定稿（Wi-Fi 传输、并排紧凑 760×480、圆角 12、密度舒适、日志默认隐藏、编号显示、发送按钮 40 高）。
+- 构建：同 v2.3，`./build.sh`；产物 `build/iPhone文件发送器.app`，版本 2.3.2。

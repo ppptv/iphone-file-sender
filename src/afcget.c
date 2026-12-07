@@ -10,10 +10,18 @@
  *   DONE <total>
  * Failure: "ERROR: ..." on stderr, non-zero exit. Remote/local paths are
  * passed as argv (UTF-8, no shell) so CJK filenames survive intact.
+ *
+ * 断点续传（v2.3.5）：默认开启（--resume，--no-resume 强制从头重下）。
+ *   本地已有部分文件时：0 < 本地 < 远端 → 校验首尾（开头 + 末尾各 256KB
+ *   与远端同偏移一致）后从本地大小处继续下；本地 == 远端 → 校验通过后
+ *   直接 DONE 不重下；本地 > 远端或校验不符 → 从头重下。PROGRESS 报绝对
+ *   偏移。新增输出：RESUME <已下> <总数>、RESUMED-COMPLETE <总数>、
+ *   RESTART <原因>。
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <libimobiledevice/libimobiledevice.h>
 #include <libimobiledevice/lockdown.h>
 #include <libimobiledevice/afc.h>
@@ -21,10 +29,45 @@
 #include <plist/plist.h>
 
 #define CHUNK_SIZE (256 * 1024)
+#define VERIFY_CHUNK (256 * 1024)
 
 static void die(const char *msg) {
     fprintf(stderr, "ERROR: %s\n", msg);
     exit(1);
+}
+
+/* 校验本地已有部分与远端同偏移内容一致：开头一块 + 末尾一块（各 ≤256KB）。
+ * handle 为已打开的远端只读句柄；不一致/读不到返回 0。 */
+static int verify_local_prefix(afc_client_t afc, uint64_t handle,
+                               const char *local, int64_t size) {
+    if (size <= 0) return 1;
+    FILE *fp = fopen(local, "rb");
+    if (!fp) return 0;
+    char *rbuf = malloc(VERIFY_CHUNK);
+    char *lbuf = malloc(VERIFY_CHUNK);
+    if (!rbuf || !lbuf) { free(rbuf); free(lbuf); fclose(fp); return 0; }
+    int ok = 1;
+    int64_t first = size < VERIFY_CHUNK ? size : VERIFY_CHUNK;
+    uint32_t nread = 0;
+    if (afc_file_seek(afc, handle, 0, SEEK_SET) != AFC_E_SUCCESS ||
+        afc_file_read(afc, handle, rbuf, (uint32_t)first, &nread) != AFC_E_SUCCESS ||
+        (int64_t)nread != first ||
+        fread(lbuf, 1, (size_t)first, fp) != (size_t)first ||
+        memcmp(rbuf, lbuf, (size_t)first) != 0) {
+        ok = 0;
+    }
+    if (ok && size > VERIFY_CHUNK) {
+        int64_t off = size - VERIFY_CHUNK;
+        nread = 0;
+        if (afc_file_seek(afc, handle, off, SEEK_SET) != AFC_E_SUCCESS ||
+            afc_file_read(afc, handle, rbuf, VERIFY_CHUNK, &nread) != AFC_E_SUCCESS ||
+            nread != VERIFY_CHUNK) ok = 0;
+        else if (fseeko(fp, off, SEEK_SET) != 0 ||
+                 fread(lbuf, 1, VERIFY_CHUNK, fp) != VERIFY_CHUNK ||
+                 memcmp(rbuf, lbuf, VERIFY_CHUNK) != 0) ok = 0;
+    }
+    free(rbuf); free(lbuf); fclose(fp);
+    return ok;
 }
 
 int main(int argc, char **argv) {
@@ -34,12 +77,17 @@ int main(int argc, char **argv) {
     const char *local = NULL;
     int network = 0;
     int network_only = 0;
+    int resume = 1; /* v2.3.5：断点续传默认开；--no-resume 强制从头 */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--network") == 0 || strcmp(argv[i], "-n") == 0) {
             network = 1;
         } else if (strcmp(argv[i], "--network-only") == 0) {
             network = 1;
             network_only = 1;
+        } else if (strcmp(argv[i], "--resume") == 0) {
+            resume = 1;
+        } else if (strcmp(argv[i], "--no-resume") == 0) {
+            resume = 0;
         } else if (!udid) {
             udid = argv[i];
         } else if (!target) {
@@ -176,15 +224,56 @@ int main(int argc, char **argv) {
         free(info);
     }
 
-    FILE *fp = fopen(local, "wb");
+    FILE *fp = NULL;
+    int64_t offset = 0;
+    if (resume && total > 0) {
+        struct stat lst;
+        int64_t local_size = -1;
+        if (stat(local, &lst) == 0) local_size = (int64_t)lst.st_size;
+        if (local_size > total) {
+            printf("RESTART local larger (%lld) than remote (%lld), downloading from 0\n",
+                   (long long)local_size, (long long)total);
+            fflush(stdout);
+        } else if (local_size == total) {
+            if (verify_local_prefix(afc, handle, local, total)) {
+                printf("RESUMED-COMPLETE %lld\n", (long long)total);
+                printf("DONE %lld\n", (long long)total);
+                fflush(stdout);
+                afc_file_close(afc, handle);
+                afc_client_free(afc);
+                idevice_free(device);
+                return 0;
+            }
+            printf("RESTART local content differs from remote, downloading from 0\n");
+            fflush(stdout);
+        } else if (local_size > 0) {
+            if (verify_local_prefix(afc, handle, local, local_size)) {
+                offset = local_size;
+                printf("RESUME %lld %lld\n", (long long)offset, (long long)total);
+                fflush(stdout);
+            } else {
+                printf("RESTART local content differs from remote, downloading from 0\n");
+                fflush(stdout);
+            }
+        }
+    }
+    fp = fopen(local, offset > 0 ? "ab" : "wb");
     if (!fp) {
         afc_file_close(afc, handle);
         afc_client_free(afc);
         idevice_free(device);
         die("无法在 Mac 上创建本地文件");
     }
+    if (offset > 0 &&
+        afc_file_seek(afc, handle, offset, SEEK_SET) != AFC_E_SUCCESS) {
+        fclose(fp);
+        afc_file_close(afc, handle);
+        afc_client_free(afc);
+        idevice_free(device);
+        die("无法定位到断点位置");
+    }
 
-    printf("PROGRESS 0 %lld\n", (long long)total);
+    printf("PROGRESS %lld %lld\n", (long long)offset, (long long)total);
     fflush(stdout);
 
     char *buf = malloc(CHUNK_SIZE);
@@ -195,7 +284,7 @@ int main(int argc, char **argv) {
         idevice_free(device);
         die("内存不足");
     }
-    int64_t got = 0;
+    int64_t got = offset;
     int failed = 0;
     for (;;) {
         uint32_t nread = 0;

@@ -102,3 +102,16 @@ cd afc-v2-build && ./build.sh
 - 修复 3：readLCContainers() 改走自带 afcls/afcget helper（Process 参数数组，无 shell），与浏览同路：afcls `container:<宿主完整 ID> Documents/Data/Application` 列客体 UUID，afcget 取每客体的 LCContainerInfo.plist（appIdentifier），再取 `Documents/Applications/<bundleID>.app/Info.plist`（CFBundleDisplayName，取不到则退回 CFBundleName / bundleID）。步骤 2 的“查看目录”仍走 afcclient，本版没动它。
 - 验证（2026-12-06，真机 Nokia 16 Pro，UDID 00008140-001259C61489801C，USB）：构建一次通过，codesign 通过，版本 2.3.4，启动存活。按新 readLCContainers 的调用形状在 helper 层复跑：afcls 列出唯一客体 0F811351-A92B-4E8D-8EF0-7FD8246BCEC3；afcget 取回 LCContainerInfo.plist，appIdentifier org.nxnative.040012f028bc2000；afcget 取回 Info.plist，CFBundleDisplayName “巫师3：狂猎 重制版”；afcls 列该客体 Documents 得 temp、log.txt（562）、log.prev.txt（562）、save，与浏览目标一致。SSH 截屏已知失败，App 内按钮点击未目视验证；用户自测：打开 v2.3.4 → “手机文件” → 位置选“LiveContainer 客体” → 点“刷新”，应先显示“正在读取 LiveContainer 客体…”，随后客体选择器出现“巫师3：狂猎 重制版”，列表出现 temp、log.txt、log.prev.txt、save。
 - 不变：v2.3.3 全部功能与定稿（深色语义色、外观切换、Wi-Fi 自动/USB/Wi-Fi、并排紧凑 760×480、圆角 12、密度舒适、日志默认隐藏、编号显示、发送按钮 40 高、浏览/提取/删除 helper 与 UTF-8 参数数组调用、仅共享 App 可浏览的限制说明）。构建：`./build.sh` 不变；产物 `build/iPhone文件发送器.app`，版本 2.3.4。
+
+## v2.3.5 断点续传 + 整文件夹导出（2026-12-08，用户要求“传送数据要支持断点续传”，后追问整文件夹导出）
+- 断点续传（发送 afcput / 提取 afcget，默认开启，App 固定传 --resume；命令行可用 --no-resume 强制从头重写）：
+  - 发送前用 afc_get_file_info 查远端已有大小（字符串数组形式，见 afcls.c 的说明，plist 形式会崩）。远端不存在 → 从 0 写；0 < 远端 < 本地 → 校验后从远端大小处继续写；远端 == 本地 → 校验通过直接 DONE 不重写；远端 > 本地 → 从头重写。
+  - 校验（防同名不同文件续错）：续传前比对远端已有部分的开头 + 末尾各 256KB 是否与本地同偏移一致；另在本地文件旁写 `<本地文件>.afc-resume` 记录（大小 + mtime），本地文件变了（大小/mtime 与记录不符）就从头重写。记录写完即删；记录不存在时仍可凭首尾校验续传（兼容旧版发了一半的文件）。
+  - 校验只是大小 + 首尾 256KB，不整文件重读校验——GB 文件重读校验太慢；同名不同文件且恰好首尾 256KB 相同的极端情况不在 v1 的防范范围，怀疑文件被换过请手动删远端文件再发。
+  - 实现：续传时远端以 AFC_FOPEN_RW 打开（不截断）+ afc_file_seek(handle, offset, SEEK_SET) 定位（afc_file_seek 在头文件里有声明，libimobiledevice 1.4.0）；本地 fseeko 到同一偏移。PROGRESS 报绝对偏移，进度条从断点处继续，不回 0。新增输出行：RESUME <已传> <总数>、RESUMED-COMPLETE <总数>、RESTART <原因>。
+  - App 界面：发送时检测到未传完会记日志“检测到未传完：已传 X / Y，断点续传…”，进度条从已传比例开始；中断的文件留在队列、标“可续传”，再点“发送”即从断点继续，不用重新选文件。提取同理，日志记“检测到本地已有部分文件：已下 X / Y，断点续传…”。
+- 整文件夹导出（新 helper afcgetdir + 浏览区文件夹导航）：
+  - 新 helper `afcgetdir <udid> [--network] <documents:<id>|container:<id>|-> <远端目录> <本地目录> [--probe]`：先统计 walk 得 TOTAL <文件数> <总字节>，再逐文件下载（FILE / PROGRESS 绝对累计 / DONE <新下数> <跳过数> <总字节>），保持目录结构（含空文件夹）。--probe 只统计不下载。
+  - 文件夹续传与 afcget 同规则：本地文件大小 == 远端大小 → 跳过不重下；0 < 本地 < 远端 → 校验首尾后续下；更大或校验不符 → 从头重下。中断后重跑一次，已完整的文件全部跳过。
+  - App 界面：文件夹行的“提取”不再禁用，点后先统计，再弹确认框（共 N 个文件、约 X 字节），确认后选 Mac 上的保存位置，文件夹以原名建在所选位置里；导出中进度条显示总体进度，完成后日志写新下/跳过数与本地路径。文件夹行另有“进入”按钮，点进子文件夹查看，卡片顶部有“返回上级”与面包屑（当前路径）；切范围 / 切 App / 切客体回到根目录。文件夹删除本版不做（只导出）。
+  - 不变：v2.3.4 全部功能与定稿（深色语义色、外观切换、Wi-Fi 自动/USB/Wi-Fi、并排紧凑 760×480、圆角 12、密度舒适、日志默认隐藏、编号显示、发送按钮 40 高、浏览/提取/删除 helper 与 UTF-8 参数数组调用、仅共享 App 可浏览的限制说明）。构建：`./build.sh` 现编 6 个 helper（applist / afcput / afcls / afcget / afcrm / afcgetdir）并逐个 codesign；产物 `build/iPhone文件发送器.app`，版本 2.3.5。

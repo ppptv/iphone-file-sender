@@ -115,6 +115,7 @@ struct QueuedFile: Identifiable, Hashable {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
     }
     var sent = false
+    var failed = false // v2.3.5：发送中断/失败后留队列，界面标“可续传”
 }
 
 enum LogKind { case info, ok, error }
@@ -258,7 +259,10 @@ final class SenderModel: ObservableObject {
         case .liveContainer: return "container:\(lcHostID ?? "")"
         }
     }
-    func browseDir() -> String {
+    // v2.3.5：浏览路径栈（文件夹导航）。browseDir() = 范围根目录 + 栈；
+    // 切范围 / 切 App / 切客体时清空栈。
+    @Published var browsePathStack: [String] = []
+    func browseRootDir() -> String {
         switch browseScope {
         case .media: return "/Downloads"
         case .appDocuments: return "Documents"
@@ -268,13 +272,34 @@ final class SenderModel: ObservableObject {
             return "Documents/Data/Application/"
         }
     }
+    func browseDir() -> String {
+        let root = browseRootDir()
+        guard !browsePathStack.isEmpty else { return root }
+        let tail = browsePathStack.joined(separator: "/")
+        if root.hasSuffix("/") { return root + tail }
+        return root + "/" + tail
+    }
     func browseLabel() -> String {
+        let base: String
         switch browseScope {
-        case .media: return "共享目录 /Downloads"
-        case .appDocuments: return "“\(browseApp?.name ?? browseAppID ?? "未选 App")”的 Documents"
-        case .appContainer: return "“\(browseApp?.name ?? browseAppID ?? "未选 App")”的容器根目录"
-        case .liveContainer: return "客体“\(browseGuest?.displayName ?? browseGuestUUID ?? "未选容器")”的 Documents"
+        case .media: base = "共享目录 /Downloads"
+        case .appDocuments: base = "“\(browseApp?.name ?? browseAppID ?? "未选 App")”的 Documents"
+        case .appContainer: base = "“\(browseApp?.name ?? browseAppID ?? "未选 App")”的容器根目录"
+        case .liveContainer: base = "客体“\(browseGuest?.displayName ?? browseGuestUUID ?? "未选容器")”的 Documents"
         }
+        guard !browsePathStack.isEmpty else { return base }
+        return base + " / " + browsePathStack.joined(separator: " / ")
+    }
+    /// 进入子文件夹；返回上级。
+    func enterFolder(_ file: RemoteFile) {
+        guard file.isDir else { return }
+        browsePathStack.append(file.name)
+        browseDirectory()
+    }
+    func goUpOneLevel() {
+        guard !browsePathStack.isEmpty else { return }
+        browsePathStack.removeLast()
+        browseDirectory()
     }
 
     var selectedDevice: Device? { devices.first { $0.udid == selectedUDID } }
@@ -651,6 +676,7 @@ final class SenderModel: ObservableObject {
     /// 切浏览范围时自动补前置步骤（v2.3.4）：切到 App 档没扫过就扫，
     /// 切到 LiveContainer 档没读过客体就读；不自动点刷新，只把选择器备好。
     func browseScopeChanged() {
+        browsePathStack = [] // v2.3.5：切范围回到根目录
         remoteFiles = []
         browsedOnce = false
         setBrowseStatus(nil)
@@ -828,7 +854,8 @@ final class SenderModel: ObservableObject {
             return
         }
         guard !file.isDir else {
-            setBrowseStatus("“\(file.name)”是文件夹，暂不支持整包提取；请先进入该文件夹再提取里面的文件", isError: true)
+            // v2.3.5：文件夹整包导出（afcgetdir），不再禁用
+            extractFolder(file)
             return
         }
         guard extractingFile == nil else { return }
@@ -851,6 +878,7 @@ final class SenderModel: ObservableObject {
             let afcget = bundledHelper("afcget")
             var args = [udid]
             if let f = netFlag { args.append(f) }
+            args.append("--resume") // v2.3.5：提取断点续传默认开
             args += [targetArg, remote, localPath]
             let p = Process()
             p.executableURL = URL(fileURLWithPath: afcget)
@@ -860,6 +888,7 @@ final class SenderModel: ObservableObject {
             p.standardError = pipe
             var output = ""
             var sawDone = false
+            var resumeLogged = false
             let handle = pipe.fileHandleForReading
             handle.readabilityHandler = { h in
                 let data = h.availableData
@@ -870,6 +899,18 @@ final class SenderModel: ObservableObject {
                     if parts.count == 3 && parts[0] == "PROGRESS",
                        let got = Int64(parts[1]), let tot = Int64(parts[2]), tot > 0 {
                         DispatchQueue.main.async { self.progress = min(max(Double(got) / Double(tot), 0), 1) }
+                    }
+                    if parts.count == 3 && parts[0] == "RESUME",
+                       let off = Int64(parts[1]), let tot = Int64(parts[2]), tot > 0, !resumeLogged {
+                        resumeLogged = true
+                        DispatchQueue.main.async {
+                            self.progress = min(max(Double(off) / Double(tot), 0), 1)
+                            self.log("检测到本地已有部分文件：已下 \(formatBytes(off)) / \(formatBytes(tot))，断点续传…", kind: .info)
+                        }
+                    }
+                    if line.hasPrefix("RESUMED-COMPLETE") && !resumeLogged {
+                        resumeLogged = true
+                        DispatchQueue.main.async { self.log("本地已有完整文件，无需重下", kind: .ok) }
                     }
                     if line.hasPrefix("DONE") { sawDone = true }
                 }
@@ -901,6 +942,140 @@ final class SenderModel: ObservableObject {
                 } else {
                     let msg = output.split(separator: "\n").last.map(String.init) ?? "退出码 \(p.terminationStatus)"
                     self.setBrowseStatus("提取失败：\(msg)，请确认手机亮屏、已解锁，再试一次", isError: true)
+                }
+            }
+        }
+    }
+
+    /// 整文件夹导出（v2.3.5，afcgetdir）：先 --probe 统计，再确认框 + 选保存位置，最后导出。
+    /// 中断后可再点一次，已下完的文件按大小跳过、不会重下（文件夹删除本版不做）。
+    func extractFolder(_ file: RemoteFile) {
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
+        guard file.isDir else { return }
+        guard extractingFile == nil else { return }
+        let remote = browseRemotePath(for: file)
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        extractingFile = file.name
+        setBrowseStatus("正在统计文件夹“\(file.name)”…", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let afcgetdir = bundledHelper("afcgetdir")
+            var probeArgs = [udid]
+            if let f = netFlag { probeArgs.append(f) }
+            probeArgs += [targetArg, remote, FileManager.default.temporaryDirectory.path, "--probe"]
+            let (probeOut, probeCode) = self.runHelper(afcgetdir, args: probeArgs)
+            var totalFiles: Int64 = 0
+            var totalBytes: Int64 = 0
+            for line in probeOut.split(separator: "\n") {
+                let parts = line.split(separator: " ")
+                if parts.count == 3 && parts[0] == "TOTAL",
+                   let n = Int64(parts[1]), let b = Int64(parts[2]) {
+                    totalFiles = n
+                    totalBytes = b
+                }
+            }
+            guard probeCode == 0 else {
+                let msg = probeOut.split(separator: "\n").last.map(String.init) ?? "退出码 \(probeCode)"
+                DispatchQueue.main.async {
+                    self.extractingFile = nil
+                    self.setBrowseStatus("统计文件夹失败：\(msg)，请确认手机亮屏、已解锁，再试一次", isError: true)
+                }
+                return
+            }
+            guard totalFiles > 0 else {
+                DispatchQueue.main.async {
+                    self.extractingFile = nil
+                    self.setBrowseStatus("文件夹“\(file.name)”是空的，没有可导出的文件", isError: true)
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "导出文件夹“\(file.name)”？"
+                alert.informativeText = "共 \(totalFiles) 个文件，约 \(formatBytes(totalBytes))，将保存到你选的文件夹里（原名 \(file.name)）。大文件夹传得慢，中断后可再点一次续传，已下完的文件不会重下。"
+                alert.alertStyle = .informational
+                alert.addButton(withTitle: "导出")
+                alert.addButton(withTitle: "取消")
+                guard alert.runModal() == .alertFirstButtonReturn else {
+                    self.extractingFile = nil
+                    return
+                }
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.canCreateDirectories = true
+                panel.prompt = "选择保存位置"
+                panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+                guard panel.runModal() == .OK, let parentURL = panel.url else {
+                    self.extractingFile = nil
+                    return
+                }
+                let destDir = parentURL.appendingPathComponent(file.name).path
+                self.progressVisible = true
+                self.progress = 0
+                self.log("正在导出文件夹：\(file.name)（\(totalFiles) 个文件，\(formatBytes(totalBytes))）→ \(destDir)\(self.useNetwork ? "（Wi-Fi）" : "")…")
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var args = [udid]
+                    if let f = netFlag { args.append(f) }
+                    args += [targetArg, remote, destDir]
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: afcgetdir)
+                    p.arguments = args
+                    let pipe = Pipe()
+                    p.standardOutput = pipe
+                    p.standardError = pipe
+                    var output = ""
+                    var sawDone = false
+                    var doneDownloaded: Int64 = 0
+                    var doneSkipped: Int64 = 0
+                    let handle = pipe.fileHandleForReading
+                    handle.readabilityHandler = { h in
+                        let data = h.availableData
+                        guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                        output += chunk
+                        for line in chunk.split(separator: "\n") {
+                            let parts = line.split(separator: " ")
+                            if parts.count == 3 && parts[0] == "PROGRESS",
+                               let got = Int64(parts[1]), let tot = Int64(parts[2]), tot > 0 {
+                                DispatchQueue.main.async { self.progress = min(max(Double(got) / Double(tot), 0), 1) }
+                            }
+                            if parts.count == 4 && parts[0] == "DONE",
+                               let d = Int64(parts[1]), let s = Int64(parts[2]) {
+                                sawDone = true
+                                doneDownloaded = d
+                                doneSkipped = s
+                            }
+                        }
+                    }
+                    do { try p.run() } catch {
+                        DispatchQueue.main.async {
+                            self.extractingFile = nil
+                            self.progressVisible = false
+                            self.setBrowseStatus("启动导出组件失败：\(error.localizedDescription)", isError: true)
+                        }
+                        return
+                    }
+                    p.waitUntilExit()
+                    handle.readabilityHandler = nil
+                    let rest = handle.readDataToEndOfFile()
+                    if let tail = String(data: rest, encoding: .utf8), !tail.isEmpty { output += tail }
+                    let ok = p.terminationStatus == 0 && sawDone
+                    DispatchQueue.main.async {
+                        self.extractingFile = nil
+                        self.progressVisible = false
+                        self.progress = ok ? 1 : self.progress
+                        if ok {
+                            self.setBrowseStatus(nil)
+                            self.log("已导出文件夹：\(destDir)（新下 \(doneDownloaded) 个，跳过已完整 \(doneSkipped) 个，共 \(formatBytes(totalBytes))）", kind: .ok)
+                            self.showToast("已导出：\(file.name)")
+                        } else {
+                            let msg = output.split(separator: "\n").last.map(String.init) ?? "退出码 \(p.terminationStatus)"
+                            self.setBrowseStatus("导出失败：\(msg)。已下完的文件已保留在 \(destDir)，再点一次提取会跳过它们、从断点继续", isError: true)
+                        }
+                    }
                 }
             }
         }
@@ -994,13 +1169,22 @@ final class SenderModel: ObservableObject {
                     okCount += 1
                     sentBytes += file.size
                     DispatchQueue.main.async {
-                        if let i = self.files.firstIndex(where: { $0.url == file.url }) { self.files[i].sent = true }
+                        if let i = self.files.firstIndex(where: { $0.url == file.url }) {
+                            self.files[i].sent = true
+                            self.files[i].failed = false
+                        }
                         self.log("已发送：\(file.name)", kind: .ok)
                     }
                 } else {
                     failCount += 1
                     sentBytes += sent
-                    DispatchQueue.main.async { self.log("发送失败：\(file.name)，可点“查看目录”确认远端路径", kind: .error) }
+                    // v2.3.5：中断的文件留在队列、标“可续传”，再点发送从断点续传
+                    DispatchQueue.main.async {
+                        if let i = self.files.firstIndex(where: { $0.url == file.url }) {
+                            self.files[i].failed = true
+                        }
+                        self.log("发送失败：\(file.name)，已传部分保留在手机上，再点“发送”从断点续传，不用重新选文件", kind: .error)
+                    }
                 }
                 DispatchQueue.main.async { self.progress = total > 0 ? Double(sentBytes) / Double(total) : 0 }
             }
@@ -1028,6 +1212,7 @@ final class SenderModel: ObservableObject {
         p.executableURL = URL(fileURLWithPath: afcput)
         var args = [udid]
         if let f = netFlag { args.append(f) }
+        args.append("--resume") // v2.3.5：断点续传默认开
         args += [target, local, remote]
         p.arguments = args
         let pipe = Pipe()
@@ -1036,6 +1221,7 @@ final class SenderModel: ObservableObject {
         var lastSent: Int64 = 0
         var sawDone = false
         var output = ""
+        var resumeLogged = false
         let handle = pipe.fileHandleForReading
         handle.readabilityHandler = { h in
             let data = h.availableData
@@ -1048,6 +1234,21 @@ final class SenderModel: ObservableObject {
                     lastSent = sent
                     let frac = total > 0 ? Double(baseSent + sent) / Double(total) : 0
                     DispatchQueue.main.async { self.progress = min(max(frac, 0), 1) }
+                }
+                // v2.3.5：断点续传状态行
+                if parts.count == 3 && parts[0] == "RESUME",
+                   let off = Int64(parts[1]), let tot = Int64(parts[2]), tot > 0, !resumeLogged {
+                    resumeLogged = true
+                    lastSent = off
+                    let frac = total > 0 ? Double(baseSent + off) / Double(total) : 0
+                    DispatchQueue.main.async {
+                        self.progress = min(max(frac, 0), 1)
+                        self.log("检测到未传完：已传 \(formatBytes(off)) / \(formatBytes(tot))，断点续传…", kind: .info)
+                    }
+                }
+                if line.hasPrefix("RESUMED-COMPLETE") && !resumeLogged {
+                    resumeLogged = true
+                    DispatchQueue.main.async { self.log("远端已有完整文件，无需重传", kind: .ok) }
                 }
                 if line.hasPrefix("DONE") { sawDone = true }
             }
@@ -1549,6 +1750,13 @@ struct ContentView: View {
                                 .foregroundColor(Theme.text)
                                 .lineLimit(1)
                             Spacer()
+                            // v2.3.5：中断后标“可续传”，再点发送从断点继续
+                            if f.failed && !f.sent {
+                                Text("可续传")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(Theme.accent)
+                                    .fixedSize()
+                            }
                             Text(formatBytes(f.size))
                                 .font(.system(size: 11))
                                 .foregroundColor(Theme.sub)
@@ -1689,6 +1897,7 @@ struct ContentView: View {
                     .truncationMode(.middle)
                     .disabled(model.sharedApps.isEmpty)
                     .onChange(of: model.browseAppID) { _ in
+                        model.browsePathStack = [] // v2.3.5：切 App 回到根目录
                         model.remoteFiles = []
                         model.browsedOnce = false
                     }
@@ -1731,6 +1940,7 @@ struct ContentView: View {
                     .truncationMode(.middle)
                     .disabled(model.lcGuests.isEmpty)
                     .onChange(of: model.browseGuestUUID) { _ in
+                        model.browsePathStack = [] // v2.3.5：切客体回到根目录
                         model.remoteFiles = []
                         model.browsedOnce = false
                     }
@@ -1741,11 +1951,22 @@ struct ContentView: View {
                         .disabled(model.readingLC || model.selectedDevice == nil)
                 }
             }
-            Text("当前：\(model.browseLabel())")
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(Theme.sub)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Text("当前：\(model.browseLabel())")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(Theme.sub)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                // v2.3.5：文件夹导航——返回上级
+                if !model.browsePathStack.isEmpty {
+                    Button("返回上级") { model.goUpOneLevel() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(model.browsing)
+                }
+            }
             if model.browsing {
                 HStack(spacing: 6) {
                     ProgressView().scaleEffect(0.7)
@@ -1774,11 +1995,19 @@ struct ContentView: View {
                                 .font(.system(size: 11))
                                 .foregroundColor(Theme.sub)
                                 .fixedSize()
+                            // v2.3.5：文件夹可进入、可整包导出
+                            if f.isDir {
+                                Button("进入") { model.enterFolder(f) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize()
+                                    .disabled(model.browsing)
+                            }
                             Button("提取") { model.extractFile(f) }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                                 .fixedSize()
-                                .disabled(f.isDir || model.extractingFile != nil)
+                                .disabled(model.extractingFile != nil)
                             Button("删除") { model.deleteRemoteFile(f) }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)

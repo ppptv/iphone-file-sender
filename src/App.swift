@@ -1,4 +1,8 @@
-// iPhone文件发送器 v2.3.7 — SwiftUI, macOS 12+, Swift 5 mode
+// iPhone文件发送器 v2.3.8 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.8 两处位置调整（用户在 v2.3.7 深色截图上红框标注）：
+// ①连接方式自动/USB/Wi-Fi 分段从设备选择器行挪到「设备」标题行右侧；
+// ②位置由下拉改为横排分段，共享目录/App 共享目录/App 容器/LiveContainer
+// 四项同时显示。其余布局与功能与 v2.3.7 完全一致。
 // v2.3.7 按用户截图重排为左右分栏扁平布局（窗口默认 1080×680、最小 960×600）：
 // 左栏=发送流程（设备 → 投递目标 → 拖放区/队列 → 发送按钮钉底），
 // 右栏=手机文件管理器整高独立滚动，跟随左侧投递目标自动刷新；
@@ -71,17 +75,25 @@ enum Theme {
 }
 
 // MARK: - 外观模式（v2.3.2：跟随系统 / 浅色 / 深色，@AppStorage 持久化）
+// v2.3.8 修“跟随系统不跟随”：旧版用 .preferredColorScheme(nil) 表示跟随
+// 系统，但 macOS 上一旦强制过浅/深色，再切回 nil 不能可靠清除窗口的强制
+// 外观，窗口停在旧外观上。改直接驱动 NSApp.appearance：跟随系统 = nil
+// （AppKit 实时跟随系统设置，运行中改系统外观即时生效），浅色 = .aqua，
+// 深色 = .darkAqua。窗口边框、系统控件、Theme 语义色一并跟随。
 enum AppearanceMode: String, CaseIterable, Identifiable {
     case system = "跟随系统"
     case light = "浅色"
     case dark = "深色"
     var id: String { rawValue }
-    var scheme: ColorScheme? {
+    var nsAppearance: NSAppearance? {
         switch self {
         case .system: return nil
-        case .light: return .light
-        case .dark: return .dark
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
         }
+    }
+    func apply() {
+        NSApp.appearance = nsAppearance
     }
 }
 
@@ -1873,8 +1885,10 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 960, minHeight: 600)
-        .preferredColorScheme(appearance.scheme)
+        // v2.3.8：不用 .preferredColorScheme（切回 nil 清不掉强制外观），
+        // 外观由 NSApp.appearance 驱动，见 AppearanceMode.apply()
         .onAppear {
+            appearance.apply()
             model.refreshDevices()
             // v2.3.7：默认窗口 1080×680，最小 960×600
             DispatchQueue.main.async {
@@ -1883,6 +1897,9 @@ struct ContentView: View {
                     window.minSize = NSSize(width: 960, height: 600)
                 }
             }
+        }
+        .onChange(of: appearanceRaw) { _ in
+            appearance.apply()
         }
         .onChange(of: model.target) { _ in
             model.applyDefaultDestDir()
@@ -2036,7 +2053,21 @@ struct ContentView: View {
 
     private var deviceSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            PaneTitle(title: "设备")
+            // v2.3.8：连接方式分段放「设备」标题行右侧，与标题同一行
+            HStack(spacing: 8) {
+                PaneTitle(title: "设备")
+                Spacer()
+                Picker("", selection: $model.connectionMode) {
+                    ForEach(ConnectionMode.allCases) { m in Text(m.rawValue).tag(m) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .frame(width: 188, height: 22)
+                .onChange(of: model.connectionMode) { _ in model.refreshDevices() }
+            }
+            .frame(height: 22)
             HStack(spacing: 8) {
                 Picker("", selection: $model.selectedUDID) {
                     if model.devices.isEmpty {
@@ -2069,14 +2100,6 @@ struct ContentView: View {
                 .frame(height: 28)
                 .fixedSize()
                 .disabled(model.refreshingDevices)
-                Picker("", selection: $model.connectionMode) {
-                    ForEach(ConnectionMode.allCases) { m in Text(m.rawValue).tag(m) }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .frame(width: 188, height: 28)
-                .onChange(of: model.connectionMode) { _ in model.refreshDevices() }
             }
             .frame(height: 28)
             if model.devices.isEmpty {
@@ -2116,13 +2139,16 @@ struct ContentView: View {
             PaneTitle(title: "投递目标")
             HStack(spacing: 8) {
                 RowLabel(text: "位置")
+                // v2.3.8：位置四项横排分段同时显示，不再用下拉
                 Picker("", selection: $model.target) {
                     ForEach(Target.allCases) { t in Text(t.rawValue).tag(t) }
                 }
                 .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(width: 260, height: 28, alignment: .leading)
-                Spacer()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .tint(Theme.accent)
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
             }
             .frame(height: 28)
 
@@ -2628,6 +2654,8 @@ struct ContentView: View {
 // MARK: - App 入口
 @main
 struct AFCFileSenderApp: App {
+    // 注意：不能在 App init 里碰 NSApp（此时 NSApp 还是 nil，会崩）；
+    // 外观在 ContentView.onAppear 里按上次选择设，切换时 onChange 设。
     var body: some Scene {
         WindowGroup {
             ContentView()

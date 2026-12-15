@@ -178,6 +178,9 @@ static int download_file(const char *remote_path, const char *local_path, int64_
     free(buf);
     fclose(fp);
     afc_file_close(g_afc, handle);
+    /* 设备中途掉线时 afc_file_read 可能返回成功但读到 0（假 EOF）：
+     * 没读满 total 一律算失败，保留已下部分，再跑一次从断点续下。 */
+    if (!failed && total > 0 && got < total) failed = 1;
     return failed ? -1 : 0;
 }
 

@@ -1,3 +1,18 @@
+// iPhone文件发送器 v2.3.6 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.6 横屏对齐布局 + 文件夹发送 + 修“查看目录”：
+// ①横屏两栏（窗口默认 960×600、最小 880×540）：左=1 选择 iPhone +
+// 2 发送到哪里，右=3 选择文件（发送按钮收进卡片底部）+ 手机文件；
+// 左右同顶同底、上下两行卡片等高（LazyVGrid 行高），分段/输入框/按钮
+// 同高，标签列等宽，浏览行图标/大小/按钮列等宽右对齐。
+// ②文件夹发送：新增 afcputdir helper，拖放与选择器都收文件夹（可与文件
+// 混排），整树发送到目的地/<文件夹名>/，含空子文件夹，逐文件断点续传、
+// 已完整跳过，中断后队列标“可续传”再点发送继续。
+// ④只看有文件的 App 开关（默认关，后台逐个 afcls 检查 Documents，进度可见可取消）；
+// ⑤手机文件管理器：新建文件夹 afcmkdir、改名 afcmv(afc_rename_path)、
+// 删除文件夹 afcrm --recursive、右键菜单，结果都显示在卡片内。
+// ③“查看目录”改走自带 afcls（Process 参数数组，无 shell/afcclient），
+// 结果直接显示在步骤 2 卡片内（列表 + 红字错误），不再只写隐藏日志。
+// v2.3.5 断点续传 + 整文件夹导出；v2.3.4 手机文件状态进卡片、LC 读取改 helper。
 // iPhone文件发送器 v2.3.4 — SwiftUI, macOS 12+, Swift 5 mode
 // v2.3.4 修复“手机文件”区看着像死功能：①浏览的前提失败只写进默认隐藏的
 // 日志，点刷新后卡片里什么都不变，现改为卡片内直接显示红字/灰字状态；
@@ -111,11 +126,32 @@ struct QueuedFile: Identifiable, Hashable {
     let id = UUID()
     let url: URL
     var name: String { url.lastPathComponent }
+    // v2.3.6：文件夹发送——入队时统计文件数与总大小
+    var isDirectory = false
+    var dirFileCount = 0
+    var dirTotalSize: Int64 = 0
     var size: Int64 {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+        if isDirectory { return dirTotalSize }
+        return (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
     }
     var sent = false
     var failed = false // v2.3.5：发送中断/失败后留队列，界面标“可续传”
+
+    /// 统计文件夹内文件数与总字节（跳过 .DS_Store 与 *.afc-resume，与 afcputdir 一致）
+    static func folderStats(_ url: URL) -> (count: Int, bytes: Int64) {
+        var count = 0
+        var bytes: Int64 = 0
+        guard let en = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return (0, 0) }
+        for case let f as URL in en {
+            if f.lastPathComponent == ".DS_Store" || f.lastPathComponent.hasSuffix(".afc-resume") { continue }
+            let v = try? f.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if v?.isRegularFile == true {
+                count += 1
+                bytes += Int64(v?.fileSize ?? 0)
+            }
+        }
+        return (count, bytes)
+    }
 }
 
 enum LogKind { case info, ok, error }
@@ -212,11 +248,117 @@ final class SenderModel: ObservableObject {
     @Published var sharedAppID: String? = nil
     @Published var scanningApps = false
     @Published var scannedOnce = false
+    // v2.3.6：只看有文件的 App（扫描到 39 个可共享 App，但很多 Documents
+    // 是空的、文件 App 里根本不显示）。开关持久化，默认关；步骤 2 与
+    // 手机文件共用同一状态与同一过滤列表。计数按扫描缓存，重新扫描失效。
+    @Published var onlyAppsWithFiles: Bool = UserDefaults.standard.bool(forKey: "onlyAppsWithFiles") {
+        didSet { UserDefaults.standard.set(onlyAppsWithFiles, forKey: "onlyAppsWithFiles") }
+    }
+    @Published var appFileCounts: [String: Int] = [:]
+    @Published var checkingAppFiles = false
+    @Published var appCheckDone = 0
+    @Published var appCheckTotal = 0
+    private var appCheckGeneration = 0
+    /// 过滤后的 App 列表（开关关 = 全部可共享 App）
+    var filteredSharedApps: [SharedAppInfo] {
+        guard onlyAppsWithFiles else { return sharedApps }
+        return sharedApps.filter { (appFileCounts[$0.bundleID] ?? 0) > 0 }
+    }
+    var appFilterSummary: String? {
+        guard onlyAppsWithFiles, scannedOnce else { return nil }
+        if checkingAppFiles {
+            return "正在检查 App 文件… \(appCheckDone)/\(appCheckTotal)（Wi-Fi 下较慢，关掉开关可取消，不影响发送/浏览）"
+        }
+        guard !sharedApps.isEmpty else { return nil }
+        return "已过滤：\(sharedApps.count) 个可共享 App 中 \(filteredSharedApps.count) 个有文件"
+    }
+    func appPickerLabel(_ a: SharedAppInfo) -> String {
+        if let n = appFileCounts[a.bundleID] { return "\(a.name)（\(n) 项）· \(a.bundleID)" }
+        return a.label
+    }
+    /// 开关变化：开 → 没计数就后台逐个检查；关 → 取消正在跑的检查。
+    func onlyAppsWithFilesChanged() {
+        if onlyAppsWithFiles {
+            if sharedApps.isEmpty {
+                if selectedDevice != nil && !scanningApps {
+                    scanApps { self.checkAppFilesIfNeeded() }
+                }
+            } else {
+                checkAppFilesIfNeeded()
+            }
+        } else {
+            appCheckGeneration += 1 // 取消后台检查
+            checkingAppFiles = false
+        }
+    }
+    /// 后台逐个用 afcls 数每个可共享 App 的 Documents 项数（不阻塞界面，
+    /// 一次一个连接；Wi-Fi 下 39 个连接会慢，进度行可见，关开关即取消）。
+    func checkAppFilesIfNeeded() {
+        guard onlyAppsWithFiles, let udid = selectedUDID, !sharedApps.isEmpty else { return }
+        let missing = sharedApps.filter { appFileCounts[$0.bundleID] == nil }
+        guard !missing.isEmpty else { adjustSelectionsAfterFilter(); return }
+        guard !checkingAppFiles else { return }
+        checkingAppFiles = true
+        appCheckTotal = sharedApps.count
+        appCheckDone = sharedApps.count - missing.count
+        appCheckGeneration += 1
+        let generation = appCheckGeneration
+        let netFlag = helperNetworkFlag
+        let apps = missing
+        log("正在检查 \(apps.count) 个 App 的 Documents 是否有文件…")
+        DispatchQueue.global(qos: .utility).async {
+            let afcls = bundledHelper("afcls")
+            for app in apps {
+                if generation != self.appCheckGeneration { return } // 已取消
+                var args = [udid]
+                if let f = netFlag { args.append(f) }
+                args += ["documents:\(app.bundleID)", "Documents"]
+                let (out, code) = self.runHelper(afcls, args: args)
+                var count = 0
+                if code == 0 {
+                    count = out.split(separator: "\n").filter { $0.contains("\t") }.count
+                }
+                DispatchQueue.main.async {
+                    guard generation == self.appCheckGeneration else { return }
+                    self.appFileCounts[app.bundleID] = count
+                    self.appCheckDone += 1
+                    if self.appCheckDone >= self.appCheckTotal {
+                        self.checkingAppFiles = false
+                        self.log("App 文件检查完成：\(self.sharedApps.count) 个可共享 App 中 \(self.filteredSharedApps.count) 个有文件", kind: .ok)
+                        self.adjustSelectionsAfterFilter()
+                    }
+                }
+            }
+        }
+    }
+    /// 当前选中的 App 被过滤掉时，移到第一个剩下的；一个不剩则清空并说明。
+    func adjustSelectionsAfterFilter() {
+        guard onlyAppsWithFiles, !checkingAppFiles else { return }
+        let filtered = filteredSharedApps
+        if let id = sharedAppID, !filtered.contains(where: { $0.bundleID == id }) {
+            sharedAppID = filtered.first?.bundleID
+        }
+        if let id = browseAppID, !filtered.contains(where: { $0.bundleID == id }) {
+            browseAppID = filtered.first?.bundleID
+            browsePathStack = []
+            remoteFiles = []
+            browsedOnce = false
+        }
+        if filtered.isEmpty && !sharedApps.isEmpty {
+            setBrowseStatus("过滤后没有 App 了：扫到的 App 的 Documents 都是空的，关掉“只看有文件的 App”可看全部", isError: true)
+        }
+    }
 
     @Published var lcHostID: String? = nil
     @Published var lcGuests: [GuestContainer] = []
     @Published var lcGuestUUID: String? = nil
     @Published var readingLC = false
+
+    // v2.3.6：“查看目录”结果直接显示在步骤 2 卡片内（旧版只写隐藏日志，看着像没反应）
+    @Published var destDirEntries: [RemoteFile] = []
+    @Published var destDirStatus: String? = nil
+    @Published var destDirStatusIsError = false
+    @Published var viewingDestDir = false
 
     @Published var files: [QueuedFile] = []
     @Published var isDropTargeted = false
@@ -327,7 +469,7 @@ final class SenderModel: ObservableObject {
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
     init() {
-        log("iPhone文件发送器 v2.3.4 已启动", kind: .info)
+        log("iPhone文件发送器 v2.3.6 已启动", kind: .info)
         log("请连接 iPhone（USB 或同一 Wi-Fi）并解锁、信任此电脑", kind: .info)
     }
 
@@ -470,6 +612,9 @@ final class SenderModel: ObservableObject {
                     return
                 }
                 self.sharedApps = sharing
+                self.appFileCounts = [:] // v2.3.6：新扫描使文件计数缓存失效
+                self.appCheckGeneration += 1
+                self.checkingAppFiles = false
                 self.log("已安装 \(apps.count) 个 App，其中 \(sharing.count) 个声明了文件共享", kind: .ok)
                 for a in sharing { self.log("  \(a.name)（\(a.bundleID)）→ Documents", kind: .info) }
                 if self.sharedAppID == nil || !sharing.contains(where: { $0.bundleID == self.sharedAppID }) {
@@ -482,6 +627,7 @@ final class SenderModel: ObservableObject {
                 if self.lcHostID == nil || !self.lcHosts.contains(where: { $0.bundleID == self.lcHostID }) {
                     self.lcHostID = self.lcHosts.first?.bundleID
                 }
+                if self.onlyAppsWithFiles { self.checkAppFilesIfNeeded() }
                 completion?()
             }
         }
@@ -509,7 +655,7 @@ final class SenderModel: ObservableObject {
         if files.isEmpty {
             return "目标：\(targetArg()) → \(destDir.isEmpty ? "/" : destDir)/〈文件名〉"
         }
-        return "目标：\(targetArg()) → \(remotePath(for: files[0]))" + (files.count > 1 ? "（等 \(files.count) 个文件）" : "")
+        return "目标：\(targetArg()) → \(remotePath(for: files[0]))" + (files[0].isDirectory ? "/（整文件夹）" : "") + (files.count > 1 ? "（等 \(files.count) 项）" : "")
     }
 
     func applyDefaultDestDir() {
@@ -696,36 +842,93 @@ final class SenderModel: ObservableObject {
         }
     }
 
-    // MARK: 查看目录
+    // MARK: 查看目录（v2.3.6：改走自带 afcls，结果显示在步骤 2 卡片内）
+    // 旧版走 afcclient + shell，且结果只写进默认隐藏的日志，用户点了看着
+    // 就像没效果。现与浏览同路：afcls + Process 参数数组，列表/错误直接
+    // 显示在目录行下方，不用展开日志。
     func viewDirectory() {
-        guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
-        let afc = homebrewBin("afcclient")
+        guard let udid = selectedUDID else {
+            destDirEntries = []
+            destDirStatus = "还没选 iPhone：请先在步骤 1 连接（插线或同一 Wi-Fi，解锁并信任）"
+            destDirStatusIsError = true
+            log("查看目录：请先选择 iPhone", kind: .error)
+            return
+        }
+        // 当前步骤 2 目的地 → afcls 目标参数 + 要列的目录
+        let targetArg: String
+        var dir = destDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch target {
+        case .media:
+            targetArg = "-"
+            if dir.isEmpty { dir = "/Downloads" }
+        case .appDocuments, .appContainer:
+            guard let appID = sharedAppID else {
+                destDirEntries = []
+                destDirStatus = "还没选 App：请先点“扫描 App 共享目录”，选一个 App 再查看目录"
+                destDirStatusIsError = true
+                log("查看目录：请先扫描并选择 App", kind: .error)
+                return
+            }
+            targetArg = (target == .appDocuments ? "documents:" : "container:") + appID
+            if dir.isEmpty { dir = target == .appDocuments ? "Documents" : "/" }
+        case .liveContainer:
+            guard let hostID = lcHostID else {
+                destDirEntries = []
+                destDirStatus = "还没找到 LiveContainer 宿主：请先扫描 App，宿主出现后再查看目录"
+                destDirStatusIsError = true
+                log("查看目录：请先选择 LiveContainer 宿主", kind: .error)
+                return
+            }
+            targetArg = "container:" + hostID
+            if dir.isEmpty { dir = "Documents/Data/Application/" }
+        }
+        guard !viewingDestDir else { return }
+        viewingDestDir = true
+        destDirStatus = "正在查看目录：\(dir)…"
+        destDirStatusIsError = false
+        let netFlag = helperNetworkFlag
+        log("正在查看目录：\(targetArg) → \(dir)…")
         DispatchQueue.global(qos: .userInitiated).async {
-            var items: [String] = []
-            var failed = false
-            switch self.target {
-            case .media:
-                let dir = self.destDir.isEmpty ? "Downloads" : self.destDir.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                let cmd = "printf 'ls \(shellQuote(dir))\nquit\n' | timeout \(self.useNetwork ? 90 : 20) \(shellQuote(afc))\(self.afcClientNetworkFlag) -u \(shellQuote(udid))"
-                let (out, code) = runShell(cmd)
-                if code != 0 { failed = true } else {
-                    items = stripANSI(out).split(separator: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty && !$0.hasPrefix("afc:") && !$0.hasPrefix("Available") && !$0.contains("commands:") && !$0.hasPrefix("Error:") }
+            let afcls = bundledHelper("afcls")
+            var args = [udid]
+            if let f = netFlag { args.append(f) }
+            args += [targetArg, dir]
+            let (out, code) = self.runHelper(afcls, args: args)
+            var files: [RemoteFile] = []
+            if code == 0 {
+                for line in out.split(separator: "\n") {
+                    let parts = line.split(separator: "\t", maxSplits: 2).map(String.init)
+                    guard parts.count == 3 else { continue }
+                    let size = Int64(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                    let isDir = parts[2].trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+                    files.append(RemoteFile(name: parts[0], size: size, isDir: isDir))
                 }
-            case .appDocuments, .appContainer:
-                guard let appID = self.sharedAppID else { DispatchQueue.main.async { self.log("请先扫描并选择 App", kind: .error) }; return }
-                items = self.afcClientList(udid: udid, hostID: appID, path: self.destDir.isEmpty ? "Documents" : self.destDir)
-            case .liveContainer:
-                guard let hostID = self.lcHostID else { DispatchQueue.main.async { self.log("请先选择 LiveContainer 宿主", kind: .error) }; return }
-                items = self.afcClientList(udid: udid, hostID: hostID, path: self.destDir.isEmpty ? "Documents" : self.destDir)
+                files.sort {
+                    if $0.isDir != $1.isDir { return $0.isDir && !$1.isDir }
+                    return $0.name.localizedCompare($1.name) == .orderedAscending
+                }
             }
             DispatchQueue.main.async {
-                if failed || items.isEmpty {
-                    self.log("目录为空或不存在：\(self.destDir)（可点“发送”后由 afcput 创建远端文件）", kind: .info)
+                self.viewingDestDir = false
+                if code != 0 {
+                    self.destDirEntries = []
+                    let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                    self.destDirStatus = "看不了这个目录（\(dir)）：\(msg)。目录可能还不存在，发送一次后会自动建；或确认手机亮屏、已解锁再试。"
+                    self.destDirStatusIsError = true
+                    self.log("查看目录失败：\(dir)（\(msg)）", kind: .error)
+                    return
+                }
+                self.destDirEntries = files
+                if files.isEmpty {
+                    self.destDirStatus = "目录 \(dir) 是空的（发送后文件会出现在这里）"
+                    self.destDirStatusIsError = false
+                    self.log("目录为空：\(dir)", kind: .info)
                 } else {
-                    self.log("目录 \(self.destDir)（\(items.count) 项）：", kind: .ok)
-                    for it in items.prefix(40) { self.log("  \(it)") }
-                    if items.count > 40 { self.log("  …还有 \(items.count - 40) 项") }
+                    self.destDirStatus = "目录 \(dir)：共 \(files.count) 项"
+                    self.destDirStatusIsError = false
+                    self.log("目录 \(dir)（\(files.count) 项）", kind: .ok)
+                    for it in files.prefix(40) { self.log("  \(it.name)\(it.isDir ? "/" : "")") }
+                    if files.count > 40 { self.log("  …还有 \(files.count - 40) 项") }
                 }
             }
         }
@@ -779,7 +982,15 @@ final class SenderModel: ObservableObject {
                     scanApps { self.browseDirectory(afterPrereq: true) }
                     return
                 }
-                browseAppID = sharedApps.first?.bundleID
+                if onlyAppsWithFiles && checkingAppFiles {
+                    setBrowseStatus("正在检查 App 文件… \(appCheckDone)/\(appCheckTotal)，稍候再点刷新", isError: false)
+                    return
+                }
+                browseAppID = filteredSharedApps.first?.bundleID
+                if browseAppID == nil {
+                    setBrowseStatus("过滤后没有有文件的 App，关掉“只看有文件的 App”可看全部", isError: true)
+                    return
+                }
             }
         case .liveContainer:
             if lcHostID == nil || lcGuests.isEmpty || browseGuestUUID == nil {
@@ -1081,13 +1292,189 @@ final class SenderModel: ObservableObject {
         }
     }
 
-    /// 删除一个手机文件（afcrm），先 NSAlert 确认，删后刷新列表。
+    // MARK: 手机文件管理（v2.3.6：新建文件夹 / 改名 / 删除文件夹）
+    @Published var managingFile: String? = nil
+
+    private func validRemoteName(_ name: String) -> String? {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.isEmpty { return "名字不能为空" }
+        if n.contains("/") { return "名字里不能有 /" }
+        if n == "." || n == ".." { return "这个名字不能用" }
+        return nil
+    }
+    private func joinRemote(_ dir: String, _ name: String) -> String {
+        if dir.hasSuffix("/") { return dir + name }
+        return dir + "/" + name
+    }
+    private func promptName(title: String, message: String, initial: String, confirm: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = initial
+        alert.accessoryView = field
+        alert.addButton(withTitle: confirm)
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue
+    }
+
+    /// 在当前浏览目录新建文件夹（afcmkdir），结果显示在卡片内，建完刷新。
+    func createFolder() {
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
+        guard managingFile == nil else { return }
+        guard let raw = promptName(title: "新建文件夹", message: "在“\(browseLabel())”里创建：", initial: "未命名文件夹", confirm: "创建") else { return }
+        if let err = validRemoteName(raw) {
+            setBrowseStatus("建不了：\(err)", isError: true)
+            return
+        }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if remoteFiles.contains(where: { $0.name == name }) {
+            setBrowseStatus("建不了：已有同名文件或文件夹“\(name)”", isError: true)
+            return
+        }
+        let remote = joinRemote(browseDir(), name)
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        managingFile = name
+        setBrowseStatus("正在创建文件夹“\(name)”…", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var args = [udid]
+            if let f = netFlag { args.append(f) }
+            args += [targetArg, remote]
+            let (out, code) = self.runHelper(bundledHelper("afcmkdir"), args: args)
+            DispatchQueue.main.async {
+                self.managingFile = nil
+                if code == 0 {
+                    self.log("已创建文件夹：\(remote)", kind: .ok)
+                    self.showToast("已创建：\(name)")
+                    self.browseDirectory()
+                } else {
+                    let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                    self.setBrowseStatus("创建文件夹失败：\(msg)", isError: true)
+                }
+            }
+        }
+    }
+
+    /// 改名（afcmv / afc_rename_path），同目录内改，撞名报错不覆盖，改完刷新。
+    func renameRemoteFile(_ file: RemoteFile) {
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
+        guard managingFile == nil else { return }
+        guard let raw = promptName(title: "改名", message: "把“\(file.name)”改成：", initial: file.name, confirm: "改名") else { return }
+        if let err = validRemoteName(raw) {
+            setBrowseStatus("改不了：\(err)", isError: true)
+            return
+        }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name == file.name { return }
+        if remoteFiles.contains(where: { $0.name == name }) {
+            setBrowseStatus("改不了：已有同名文件或文件夹“\(name)”，不会覆盖", isError: true)
+            return
+        }
+        let from = browseRemotePath(for: file)
+        let to = joinRemote(browseDir(), name)
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        managingFile = file.name
+        setBrowseStatus("正在改名：“\(file.name)” → “\(name)”…", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var args = [udid]
+            if let f = netFlag { args.append(f) }
+            args += [targetArg, from, to]
+            let (out, code) = self.runHelper(bundledHelper("afcmv"), args: args)
+            DispatchQueue.main.async {
+                self.managingFile = nil
+                if code == 0 {
+                    self.log("已改名：\(from) → \(to)", kind: .ok)
+                    self.showToast("已改名：\(name)")
+                    self.browseDirectory()
+                } else {
+                    let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                    self.setBrowseStatus("改名失败：\(msg)", isError: true)
+                }
+            }
+        }
+    }
+
+    /// 删除（afcrm）：文件直接删；文件夹先统计项数、确认后递归删整树。
     func deleteRemoteFile(_ file: RemoteFile) {
         guard let udid = selectedUDID else {
             setBrowseStatus("请先在步骤 1 选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
             return
         }
-        guard deletingFile == nil else { return }
+        guard deletingFile == nil, managingFile == nil else { return }
+        let remote = browseRemotePath(for: file)
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        if file.isDir {
+            // 先用 afcgetdir --probe 数一下里面有多少项，确认框里写明
+            managingFile = file.name
+            setBrowseStatus("正在统计文件夹“\(file.name)”…", isError: false)
+            DispatchQueue.global(qos: .userInitiated).async {
+                var probeArgs = [udid]
+                if let f = netFlag { probeArgs.append(f) }
+                probeArgs += [targetArg, remote, FileManager.default.temporaryDirectory.path, "--probe"]
+                let (probeOut, probeCode) = self.runHelper(bundledHelper("afcgetdir"), args: probeArgs)
+                var count: Int64 = -1
+                var bytes: Int64 = 0
+                for line in probeOut.split(separator: "\n") {
+                    let parts = line.split(separator: " ")
+                    if parts.count == 3 && parts[0] == "TOTAL",
+                       let n = Int64(parts[1]), let b = Int64(parts[2]) { count = n; bytes = b }
+                }
+                DispatchQueue.main.async {
+                    self.managingFile = nil
+                    self.setBrowseStatus(nil)
+                    let alert = NSAlert()
+                    alert.messageText = "确定删除文件夹“\(file.name)”吗？"
+                    alert.informativeText = (probeCode == 0 && count >= 0)
+                        ? "将从手机的 \(self.browseLabel()) 里永久删除这个文件夹和里面全部内容（共 \(count) 个文件，约 \(formatBytes(bytes))），此操作无法恢复。"
+                        : "将从手机的 \(self.browseLabel()) 里永久删除这个文件夹和里面全部内容，此操作无法恢复。"
+                    alert.alertStyle = .warning
+                    alert.addButton(withTitle: "删除整个文件夹")
+                    alert.addButton(withTitle: "取消")
+                    guard alert.runModal() == .alertFirstButtonReturn else { return }
+                    self.deletingFile = file.name
+                    self.log("正在删除文件夹：\(file.name)（整树）…")
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        var args = [udid]
+                        if let f = netFlag { args.append(f) }
+                        args.append("--recursive")
+                        args += [targetArg, remote]
+                        let (out, code) = self.runHelper(bundledHelper("afcrm"), args: args)
+                        var delFiles: Int64 = 0
+                        var delDirs: Int64 = 0
+                        for line in out.split(separator: "\n") {
+                            let parts = line.split(separator: " ")
+                            if parts.count >= 3 && parts[0] == "DELETED-RECURSIVE",
+                               let a = Int64(parts[1]), let b = Int64(parts[2]) { delFiles = a; delDirs = b }
+                        }
+                        DispatchQueue.main.async {
+                            self.deletingFile = nil
+                            if code == 0 {
+                                self.setBrowseStatus(nil)
+                                self.log("已删除文件夹：\(file.name)（\(delFiles) 个文件、\(delDirs) 个文件夹）", kind: .ok)
+                                self.showToast("已删除文件夹：\(file.name)")
+                                self.browseDirectory()
+                            } else {
+                                let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                                self.setBrowseStatus("删除文件夹失败：\(msg)，请确认手机亮屏、已解锁，再试一次", isError: true)
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
         let alert = NSAlert()
         alert.messageText = "确定删除“\(file.name)”吗？"
         alert.informativeText = "将从手机的 \(browseLabel()) 里永久删除，此操作无法恢复。"
@@ -1095,17 +1482,13 @@ final class SenderModel: ObservableObject {
         alert.addButton(withTitle: "删除")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let remote = browseRemotePath(for: file)
-        let targetArg = browseTargetArg()
-        let netFlag = helperNetworkFlag
         deletingFile = file.name
         log("正在删除手机文件：\(file.name)…")
         DispatchQueue.global(qos: .userInitiated).async {
-            let afcrm = bundledHelper("afcrm")
             var args = [udid]
             if let f = netFlag { args.append(f) }
             args += [targetArg, remote]
-            let (out, code) = self.runHelper(afcrm, args: args)
+            let (out, code) = self.runHelper(bundledHelper("afcrm"), args: args)
             DispatchQueue.main.async {
                 self.deletingFile = nil
                 if code == 0 {
@@ -1126,17 +1509,28 @@ final class SenderModel: ObservableObject {
         var added = 0
         for url in urls {
             guard !files.contains(where: { $0.url == url }) else { continue }
-            files.append(QueuedFile(url: url))
+            var q = QueuedFile(url: url)
+            // v2.3.6：文件夹发送——入队时认出文件夹并统计文件数/总大小
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+            if isDir {
+                let st = QueuedFile.folderStats(url)
+                q.isDirectory = true
+                q.dirFileCount = st.count
+                q.dirTotalSize = st.bytes
+            }
+            files.append(q)
             added += 1
         }
-        if added > 0 { log("已加入 \(added) 个文件（共 \(files.count) 个，\(formatBytes(totalBytes))）") }
+        if added > 0 { log("已加入 \(added) 项（共 \(files.count) 项，\(formatBytes(totalBytes))）") }
     }
 
     func pickFiles() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true // v2.3.6：文件夹也能选，与文件可混选
         panel.canChooseFiles = true
+        panel.prompt = "加入发送队列"
+        panel.message = "选择要发送到手机的文件或文件夹（可多选，文件夹整包发送）"
         if panel.runModal() == .OK { addFiles(panel.urls) }
     }
 
@@ -1152,7 +1546,7 @@ final class SenderModel: ObservableObject {
         sending = true
         progressVisible = true
         progress = 0
-        log("开始发送 \(queue.count) 个文件到 \(targetArg) → \(dest)\(wifiSuffix)…")
+        log("开始发送 \(queue.count) 项到 \(targetArg) → \(dest)\(wifiSuffix)…")
         DispatchQueue.global(qos: .userInitiated).async {
             let afcput = bundledHelper("afcput")
             var okCount = 0
@@ -1161,10 +1555,16 @@ final class SenderModel: ObservableObject {
             let total = self.totalBytes
             for (idx, file) in queue.enumerated() {
                 let remote = self.remotePath(for: file)
-                DispatchQueue.main.async { self.log("正在发送 \(idx + 1)/\(queue.count)：\(file.name)（\(formatBytes(file.size))）→ \(remote)") }
-                let (done, sent) = self.runAfcput(afcput: afcput, udid: udid, target: targetArg,
-                                                  local: file.url.path, remote: remote,
-                                                  baseSent: sentBytes, total: total, netFlag: netFlag)
+                let kindText = file.isDirectory ? "文件夹，\(file.dirFileCount) 个文件，" : ""
+                DispatchQueue.main.async { self.log("正在发送 \(idx + 1)/\(queue.count)：\(file.name)（\(kindText)\(formatBytes(file.size))）→ \(remote)") }
+                // v2.3.6：文件夹走 afcputdir 整树发送，文件走 afcput；都带断点续传
+                let (done, sent) = file.isDirectory
+                    ? self.runAfcputDir(udid: udid, target: targetArg,
+                                        local: file.url.path, remote: remote,
+                                        baseSent: sentBytes, total: total, netFlag: netFlag)
+                    : self.runAfcput(afcput: afcput, udid: udid, target: targetArg,
+                                     local: file.url.path, remote: remote,
+                                     baseSent: sentBytes, total: total, netFlag: netFlag)
                 if done {
                     okCount += 1
                     sentBytes += file.size
@@ -1183,7 +1583,7 @@ final class SenderModel: ObservableObject {
                         if let i = self.files.firstIndex(where: { $0.url == file.url }) {
                             self.files[i].failed = true
                         }
-                        self.log("发送失败：\(file.name)，已传部分保留在手机上，再点“发送”从断点续传，不用重新选文件", kind: .error)
+                        self.log("发送失败：\(file.name)，已传部分保留在手机上，再点“发送”从断点续传（已完整的文件会跳过），不用重新选", kind: .error)
                     }
                 }
                 DispatchQueue.main.async { self.progress = total > 0 ? Double(sentBytes) / Double(total) : 0 }
@@ -1192,11 +1592,11 @@ final class SenderModel: ObservableObject {
                 self.sending = false
                 self.progress = failCount == 0 ? 1 : self.progress
                 if failCount == 0 {
-                    self.log("发送完成：\(okCount) 个文件", kind: .ok)
-                    self.showToast("发送完成 · \(okCount) 个文件")
+                    self.log("发送完成：\(okCount) 项", kind: .ok)
+                    self.showToast("发送完成 · \(okCount) 项")
                 } else {
-                    self.log("发送结束：成功 \(okCount) 个，失败 \(failCount) 个", kind: .error)
-                    self.showToast("发送结束 · 成功 \(okCount) 个，失败 \(failCount) 个")
+                    self.log("发送结束：成功 \(okCount) 项，失败 \(failCount) 项", kind: .error)
+                    self.showToast("发送结束 · 成功 \(okCount) 项，失败 \(failCount) 项")
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     if !self.sending { self.progressVisible = false }
@@ -1268,6 +1668,76 @@ final class SenderModel: ObservableObject {
         }
         return (sawDone || p.terminationStatus == 0, lastSent)
     }
+
+    /// 运行一次 afcputdir（整文件夹发送，v2.3.6），解析 TOTAL/FILE/PROGRESS/DONE。
+    /// 返回 (成功, 本文件夹已发送字节)。进度为绝对累计（含跳过/续传已有部分）。
+    private func runAfcputDir(udid: String, target: String, local: String, remote: String,
+                              baseSent: Int64, total: Int64, netFlag: String? = nil) -> (Bool, Int64) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bundledHelper("afcputdir"))
+        var args = [udid]
+        if let f = netFlag { args.append(f) }
+        args.append("--resume")
+        args += [target, local, remote]
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        var lastSent: Int64 = 0
+        var sawDone = false
+        var doneSent: Int64 = 0
+        var doneSkipped: Int64 = 0
+        var output = ""
+        let handle = pipe.fileHandleForReading
+        handle.readabilityHandler = { h in
+            let data = h.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            output += chunk
+            for line in chunk.split(separator: "\n") {
+                let parts = line.split(separator: " ")
+                if parts.count == 3 && parts[0] == "PROGRESS",
+                   let sent = Int64(parts[1]), parts[2] != "0" {
+                    lastSent = sent
+                    let frac = total > 0 ? Double(baseSent + sent) / Double(total) : 0
+                    DispatchQueue.main.async { self.progress = min(max(frac, 0), 1) }
+                }
+                if parts.count == 4 && parts[0] == "DONE",
+                   let a = Int64(parts[1]), let b = Int64(parts[2]) {
+                    sawDone = true
+                    doneSent = a
+                    doneSkipped = b
+                }
+            }
+        }
+        do { try p.run() } catch {
+            DispatchQueue.main.async { self.log("启动文件夹发送组件失败：\(error.localizedDescription)", kind: .error) }
+            return (false, 0)
+        }
+        p.waitUntilExit()
+        handle.readabilityHandler = nil
+        let rest = handle.readDataToEndOfFile()
+        if let tail = String(data: rest, encoding: .utf8), !tail.isEmpty {
+            output += tail
+            for line in tail.split(separator: "\n") {
+                let parts = line.split(separator: " ")
+                if parts.count == 4 && parts[0] == "DONE",
+                   let a = Int64(parts[1]), let b = Int64(parts[2]) {
+                    sawDone = true
+                    doneSent = a
+                    doneSkipped = b
+                }
+            }
+        }
+        if p.terminationStatus != 0 {
+            let msg = output.split(separator: "\n").last.map(String.init) ?? "退出码 \(p.terminationStatus)"
+            DispatchQueue.main.async { self.log("afcputdir 失败：\(msg)", kind: .error) }
+            return (false, lastSent)
+        }
+        DispatchQueue.main.async {
+            self.log("文件夹发送完成：新传 \(doneSent) 个文件，跳过已完整 \(doneSkipped) 个", kind: .ok)
+        }
+        return (sawDone || p.terminationStatus == 0, lastSent)
+    }
 }
 
 // MARK: - UI 组件
@@ -1287,12 +1757,30 @@ struct Card<Content: View>: View {
     let content: Content
     init(@ViewBuilder content: () -> Content) { self.content = content() }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) { content }
-            .padding(12)
-            .background(Theme.card)
-            .cornerRadius(12)
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line.opacity(0.6), lineWidth: 0.5))
-            .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 2)
+        // v2.3.6 对齐：卡片撑满所在格子（同行等高、左右同顶同底），
+        // 内容靠上、底部留白由 Spacer 吃掉，四张卡底边齐平。
+        VStack(alignment: .leading, spacing: 8) {
+            content
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Theme.card)
+        .cornerRadius(12)
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line.opacity(0.6), lineWidth: 0.5))
+        .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 2)
+    }
+}
+
+/// v2.3.6 对齐：固定宽标签列，设备/宿主/容器/目录/位置/App 的输入框左边缘齐平。
+struct RowLabel: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundColor(Theme.text)
+            .frame(width: 40, alignment: .leading)
+            .fixedSize()
     }
 }
 
@@ -1307,6 +1795,7 @@ struct SectionTitle: View {
                 .foregroundColor(Theme.text)
             Spacer()
         }
+        .frame(height: 22) // v2.3.6：四张卡标题同一基线高度
     }
 }
 
@@ -1318,34 +1807,27 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            GeometryReader { geo in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        header
-                        if geo.size.width >= 720 {  // v2.3.1：阈值 640→720；720 宽时每张卡 (720-24-10)/2=343，卡内 319，够放收缩后的内容；<720 单列
-                            HStack(alignment: .top, spacing: 10) {
-                                deviceCard
-                                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                                    .layoutPriority(0)
-                                targetCard
-                                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                                    .layoutPriority(0)
-                            }
-                        } else {
-                            deviceCard
-                            targetCard
-                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    header
+                    // v2.3.6 横屏两栏：左=1 设备 + 2 目的地，右=3 选择文件
+                    // （发送按钮在卡内底部）+ 手机文件。LazyVGrid 两列：
+                    // 同一行卡片等高，左右同顶同底，模块对齐。
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10, alignment: .topLeading),
+                                        GridItem(.flexible(), spacing: 10, alignment: .topLeading)],
+                              alignment: .leading, spacing: 10) {
+                        deviceCard
                         fileCard
-                        actionArea
+                        targetCard
                         browseCard
-                        logToggleRow
-                        if model.showLog { logCard }
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    logToggleRow
+                    if model.showLog { logCard }
                 }
-                .background(Theme.bg)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .background(Theme.bg)
             if let toast = model.toast {
                 Text(toast)
                     .font(.system(size: 12, weight: .medium))
@@ -1358,19 +1840,23 @@ struct ContentView: View {
                     .transition(.opacity)
             }
         }
-        .frame(minWidth: 680, minHeight: 440)
+        .frame(minWidth: 880, minHeight: 540)
         .preferredColorScheme(appearance.scheme)
         .onAppear {
             model.refreshDevices()
-            // 默认窗口 760x480（v2.3.1：640→760；760 宽时每张卡 (760-24-10)/2=363，卡内 339，留有余量），最小 680x440
+            // v2.3.6 横屏：默认窗口 960×600，最小 880×540
             DispatchQueue.main.async {
                 if let window = NSApp.windows.first {
-                    window.setContentSize(NSSize(width: 760, height: 480))
-                    window.minSize = NSSize(width: 680, height: 440)
+                    window.setContentSize(NSSize(width: 960, height: 600))
+                    window.minSize = NSSize(width: 880, height: 540)
                 }
             }
         }
-        .onChange(of: model.target) { _ in model.applyDefaultDestDir() }
+        .onChange(of: model.target) { _ in
+            model.applyDefaultDestDir()
+            model.destDirEntries = []
+            model.destDirStatus = nil
+        }
         .onChange(of: model.lcGuestUUID) { _ in
             if model.target == .liveContainer { model.applyDefaultDestDir() }
         }
@@ -1430,7 +1916,32 @@ struct ContentView: View {
         }
     }
 
-    // MARK: 卡片 1 — 设备（v2.3：连接模式 自动/USB/Wi-Fi + 传输方式徽标）
+    /// v2.3.6：只看有文件的 App 开关（步骤 2 与手机文件共用同一状态）
+    private var onlyFilesToggleRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                RowLabel(text: "")
+                Toggle("只看有文件的 App", isOn: Binding(
+                    get: { model.onlyAppsWithFiles },
+                    set: { model.onlyAppsWithFiles = $0; model.onlyAppsWithFilesChanged() }))
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12))
+                    .frame(height: 24)
+                Spacer()
+            }
+            if let summary = model.appFilterSummary {
+                HStack(spacing: 8) {
+                    RowLabel(text: "")
+                    Text(summary)
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.sub)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    // MARK: 卡片 1 — 设备（左上）（v2.3：连接模式 自动/USB/Wi-Fi + 传输方式徽标）
     private var deviceCard: some View {
         Card {
             SectionTitle(n: 1, title: "选择 iPhone")
@@ -1440,9 +1951,11 @@ struct ContentView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
+            .frame(height: 30)
             .fixedSize(horizontal: false, vertical: true)
             .onChange(of: model.connectionMode) { _ in model.refreshDevices() }
             HStack(spacing: 8) {
+                RowLabel(text: "设备")
                 Picker("", selection: $model.selectedUDID) {
                     if model.devices.isEmpty {
                         Text("未发现设备").tag(String?.none)
@@ -1461,6 +1974,7 @@ struct ContentView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .frame(height: 30)
                 .disabled(model.devices.isEmpty)
                 if let dev = model.selectedDevice {
                     Text(dev.transportLabel)
@@ -1539,6 +2053,7 @@ struct ContentView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
+            .frame(height: 30)
             .fixedSize(horizontal: false, vertical: true)
 
             switch model.target {
@@ -1548,6 +2063,7 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             case .appDocuments, .appContainer:
                 HStack(spacing: 8) {
+                    RowLabel(text: "")
                     Button(model.scanningApps ? "扫描中…" : "扫描 App 共享目录") {
                         model.scanApps()
                     }
@@ -1563,13 +2079,13 @@ struct ContentView: View {
                     }
                 }
                 HStack {
-                    Text("App").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                    RowLabel(text: "App")
                     Picker("", selection: $model.sharedAppID) {
-                        if model.sharedApps.isEmpty {
-                            Text(model.scannedOnce ? "没有可共享的 App" : "请先点“扫描”").tag(String?.none)
+                        if model.filteredSharedApps.isEmpty {
+                            Text(model.scannedOnce ? (model.onlyAppsWithFiles ? "没有有文件的 App" : "没有可共享的 App") : "请先点“扫描”").tag(String?.none)
                         } else {
-                            ForEach(model.sharedApps) { a in
-                                Text(a.label)
+                            ForEach(model.filteredSharedApps) { a in
+                                Text(model.appPickerLabel(a))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .tag(String?.some(a.bundleID))
@@ -1582,14 +2098,16 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .disabled(model.sharedApps.isEmpty)
+                    .frame(height: 30)
+                    .disabled(model.filteredSharedApps.isEmpty)
                 }
+                onlyFilesToggleRow
             case .liveContainer:
                 Text("把文件发进 LiveContainer 里的某个客体 App（游戏）容器。")
                     .font(.system(size: 12)).foregroundColor(Theme.sub)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    Text("宿主").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                    RowLabel(text: "宿主")
                     Picker("", selection: $model.lcHostID) {
                         if model.lcHosts.isEmpty {
                             Text(model.scannedOnce ? "未找到 LiveContainer" : "请先在上方扫描 App").tag(String?.none)
@@ -1611,6 +2129,7 @@ struct ContentView: View {
                     .disabled(model.lcHosts.isEmpty)
                 }
                 HStack(spacing: 8) {
+                    RowLabel(text: "")
                     Button(model.readingLC ? "读取中…" : "读取容器") {
                         model.readLCContainers()
                     }
@@ -1626,7 +2145,7 @@ struct ContentView: View {
                     }
                 }
                 HStack {
-                    Text("容器").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
+                    RowLabel(text: "容器")
                     Picker("", selection: $model.lcGuestUUID) {
                         if model.lcGuests.isEmpty {
                             Text("请先点“读取容器”").tag(String?.none)
@@ -1656,18 +2175,19 @@ struct ContentView: View {
             }
 
             HStack(spacing: 8) {
-                Text("目录").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.text)
-                    .fixedSize()
+                RowLabel(text: "目录")
                 TextField("", text: $model.destDir)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12))
                     .frame(minWidth: 0, maxWidth: .infinity)
+                    .frame(height: 30)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("查看目录") { model.viewDirectory() }
+                Button(model.viewingDestDir ? "查看中…" : "查看目录") { model.viewDirectory() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .frame(height: 30)
                     .fixedSize()
-                    .disabled(model.selectedDevice == nil)
+                    .disabled(model.viewingDestDir)
             }
             Text(model.computedLine())
                 .font(.system(size: 12, design: .monospaced))
@@ -1678,6 +2198,50 @@ struct ContentView: View {
                 .font(.system(size: 12))
                 .foregroundColor(Theme.sub)
                 .fixedSize(horizontal: false, vertical: true)
+            // v2.3.6：“查看目录”结果直接显示在卡片内，不用展开日志
+            if model.viewingDestDir {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.7)
+                    Text("正在查看目录…")
+                        .font(.system(size: 12))
+                        .foregroundColor(Theme.sub)
+                }
+                .frame(height: 22)
+            } else if let st = model.destDirStatus {
+                HStack(alignment: .top, spacing: 4) {
+                    Image(systemName: model.destDirStatusIsError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .font(.system(size: 11))
+                    Text(st)
+                        .font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundColor(model.destDirStatusIsError ? Theme.danger : Theme.sub)
+            }
+            if !model.destDirEntries.isEmpty {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(model.destDirEntries) { f in
+                            HStack(spacing: 8) {
+                                Image(systemName: f.isDir ? "folder.fill" : "doc.fill")
+                                    .foregroundColor(f.isDir ? Theme.accent : Theme.sub)
+                                    .frame(width: 18)
+                                Text(f.name)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Theme.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Text(f.isDir ? "文件夹" : formatBytes(f.size))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Theme.sub)
+                                    .frame(width: 62, alignment: .trailing)
+                            }
+                            .frame(height: 26)
+                        }
+                    }
+                }
+                .frame(maxHeight: 104)
+            }
         }
     }
 
@@ -1693,7 +2257,13 @@ struct ContentView: View {
     // MARK: 卡片 3 — 文件
     private var fileCard: some View {
         Card {
-            SectionTitle(n: 3, title: "选择文件")
+            HStack(spacing: 6) {
+                StepCircle(n: 3)
+                Text("选择文件").font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.text)
+                Text("文件 / 文件夹 · 断点续传").font(.system(size: 11)).foregroundColor(Theme.sub)
+                Spacer()
+            }
+            .frame(height: 22)
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
                     .strokeBorder(model.isDropTargeted ? Theme.accent : Theme.line,
@@ -1705,23 +2275,24 @@ struct ContentView: View {
                         .font(.system(size: 18))
                         .foregroundColor(Theme.accent)
                     if model.files.isEmpty {
-                        Text("把文件拖到这里")
+                        Text("把文件或文件夹拖到这里")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(Theme.text)
-                        Text("或点击右侧按钮选择，可多选")
+                        Text("或点击下方按钮选择，可多选，文件夹整包发送")
                             .font(.system(size: 11))
                             .foregroundColor(Theme.sub)
                     } else {
-                        Text("已选 \(model.files.count) 个文件 · \(formatBytes(model.totalBytes))")
+                        Text("已选 \(model.files.count) 项 · \(formatBytes(model.totalBytes))")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundColor(Theme.text)
-                        Text("可继续拖入更多文件")
+                        Text("可继续拖入更多文件或文件夹")
                             .font(.system(size: 11))
                             .foregroundColor(Theme.sub)
                     }
                 }
-                .padding(.vertical, 10)
+                .padding(.vertical, 8)
             }
+            .frame(height: 78)
             .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
                 var urls: [URL] = []
                 let group = DispatchGroup()
@@ -1740,16 +2311,25 @@ struct ContentView: View {
                 return true
             }
             if !model.files.isEmpty {
-                VStack(spacing: 4) {
+                ScrollView {
+                VStack(spacing: 0) {
                     ForEach(model.files) { f in
                         HStack(spacing: 8) {
-                            Image(systemName: f.sent ? "checkmark.circle.fill" : "doc.fill")
+                            Image(systemName: f.sent ? "checkmark.circle.fill" : (f.isDirectory ? "folder.fill" : "doc.fill"))
                                 .foregroundColor(f.sent ? Theme.success : Theme.accent)
+                                .frame(width: 18)
                             Text(f.name)
                                 .font(.system(size: 12))
                                 .foregroundColor(Theme.text)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                             Spacer()
+                            if f.isDirectory {
+                                Text("\(f.dirFileCount) 个文件")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(Theme.sub)
+                                    .fixedSize()
+                            }
                             // v2.3.5：中断后标“可续传”，再点发送从断点继续
                             if f.failed && !f.sent {
                                 Text("可续传")
@@ -1760,6 +2340,7 @@ struct ContentView: View {
                             Text(formatBytes(f.size))
                                 .font(.system(size: 11))
                                 .foregroundColor(Theme.sub)
+                                .frame(width: 72, alignment: .trailing)
                             Button {
                                 model.files.removeAll { $0.id == f.id }
                             } label: {
@@ -1767,18 +2348,26 @@ struct ContentView: View {
                                     .foregroundColor(Theme.sub)
                             }
                             .buttonStyle(.plain)
+                            .frame(width: 20)
                             .disabled(model.sending)
                         }
+                        .frame(height: 28)
                         .padding(.horizontal, 4)
                     }
                 }
+                }
+                .frame(maxHeight: 84)
             }
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
-                Button("选择文件…") { model.pickFiles() }
+                Button("选择文件 / 文件夹…") { model.pickFiles() }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .frame(height: 30)
                     .disabled(model.sending)
             }
+            // v2.3.6：发送按钮收进步骤 3 卡片底部，全卡宽
+            actionArea
         }
     }
 
@@ -1805,7 +2394,7 @@ struct ContentView: View {
                     } else {
                         Image(systemName: "paperplane.fill")
                     }
-                    Text(model.sending ? "正在发送…" : (model.files.isEmpty ? "发送到手机" : "发送到手机（\(model.files.count) 个文件）"))
+                    Text(model.sending ? "正在发送…" : (model.files.isEmpty ? "发送到手机" : "发送到手机（\(model.files.count) 项）"))
                         .font(.system(size: 14, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
@@ -1831,18 +2420,26 @@ struct ContentView: View {
                 Text("手机文件")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(Theme.text)
-                Text("浏览 · 提取到 Mac · 删除")
+                Text("浏览 · 提取 · 改名 · 删除")
                     .font(.system(size: 11))
                     .foregroundColor(Theme.sub)
                 Spacer()
+                Button("新建文件夹") { model.createFolder() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .frame(height: 26)
+                    .fixedSize()
+                    .disabled(model.browsing || model.managingFile != nil || model.selectedDevice == nil)
                 Button(model.browsing ? "浏览中…" : "刷新") {
                     model.browseDirectory()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .frame(height: 26)
                 .fixedSize()
                 .disabled(model.browsing || model.selectedDevice == nil)
             }
+            .frame(height: 22)
             // v2.3.4：状态直接显示在卡片里（日志默认隐藏，只写日志等于没说）
             if let s = model.browseStatus {
                 HStack(spacing: 4) {
@@ -1856,10 +2453,7 @@ struct ContentView: View {
             }
             // 浏览范围：全部已开启文件共享的 App，不只限于步骤 2 选中的那一个
             HStack(spacing: 8) {
-                Text("位置")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Theme.text)
-                    .fixedSize()
+                RowLabel(text: "位置")
                 Picker("", selection: $model.browseScope) {
                     ForEach(BrowseScope.allCases) { s in Text(s.rawValue).tag(s) }
                 }
@@ -1873,16 +2467,13 @@ struct ContentView: View {
             }
             if model.browseScope == .appDocuments || model.browseScope == .appContainer {
                 HStack(spacing: 8) {
-                    Text("App")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(Theme.text)
-                        .fixedSize()
+                    RowLabel(text: "App")
                     Picker("", selection: $model.browseAppID) {
-                        if model.sharedApps.isEmpty {
-                            Text(model.scannedOnce ? "没有可共享的 App" : "请先在步骤 2 点“扫描 App 共享目录”").tag(String?.none)
+                        if model.filteredSharedApps.isEmpty {
+                            Text(model.scannedOnce ? (model.onlyAppsWithFiles ? "没有有文件的 App" : "没有可共享的 App") : "请先在步骤 2 点“扫描 App 共享目录”").tag(String?.none)
                         } else {
-                            ForEach(model.sharedApps) { a in
-                                Text(a.label)
+                            ForEach(model.filteredSharedApps) { a in
+                                Text(model.appPickerLabel(a))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .tag(String?.some(a.bundleID))
@@ -1907,7 +2498,8 @@ struct ContentView: View {
                         .fixedSize()
                         .disabled(model.scanningApps || model.selectedDevice == nil)
                 }
-                if model.scannedOnce {
+                onlyFilesToggleRow
+                if model.scannedOnce && !model.onlyAppsWithFiles {
                     Text("已扫描到 \(model.sharedApps.count) 个开启了文件共享的 App，都可以在这里浏览、提取、删除。")
                         .font(.system(size: 11))
                         .foregroundColor(Theme.sub)
@@ -1916,10 +2508,7 @@ struct ContentView: View {
             }
             if model.browseScope == .liveContainer {
                 HStack(spacing: 8) {
-                    Text("容器")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(Theme.text)
-                        .fixedSize()
+                    RowLabel(text: "容器")
                     Picker("", selection: $model.browseGuestUUID) {
                         if model.lcGuests.isEmpty {
                             Text(model.readingLC ? "正在读取客体…" : "未读到客体，点刷新自动读取").tag(String?.none)
@@ -1980,11 +2569,13 @@ struct ContentView: View {
                     .foregroundColor(Theme.sub)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                VStack(spacing: 4) {
+                ScrollView {
+                VStack(spacing: 0) {
                     ForEach(model.remoteFiles) { f in
                         HStack(spacing: 8) {
                             Image(systemName: f.isDir ? "folder.fill" : "doc.fill")
                                 .foregroundColor(f.isDir ? Theme.accent : Theme.sub)
+                                .frame(width: 18)
                             Text(f.name)
                                 .font(.system(size: 12))
                                 .foregroundColor(Theme.text)
@@ -1994,30 +2585,50 @@ struct ContentView: View {
                             Text(f.isDir ? "文件夹" : formatBytes(f.size))
                                 .font(.system(size: 11))
                                 .foregroundColor(Theme.sub)
-                                .fixedSize()
+                                .frame(width: 62, alignment: .trailing)
                             // v2.3.5：文件夹可进入、可整包导出
+                            // 文件行留一个等宽空位，与文件夹行的“进入”列对齐
                             if f.isDir {
                                 Button("进入") { model.enterFolder(f) }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
-                                    .fixedSize()
+                                    .frame(width: 48, height: 26)
                                     .disabled(model.browsing)
+                            } else {
+                                Spacer().frame(width: 48)
                             }
                             Button("提取") { model.extractFile(f) }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .fixedSize()
+                                .frame(width: 48, height: 26)
                                 .disabled(model.extractingFile != nil)
+                            Button("改名") { model.renameRemoteFile(f) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .frame(width: 48, height: 26)
+                                .disabled(model.managingFile != nil)
                             Button("删除") { model.deleteRemoteFile(f) }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .fixedSize()
+                                .frame(width: 48, height: 26)
                                 .foregroundColor(Theme.danger)
                                 .disabled(model.deletingFile != nil)
                         }
-                        .padding(.horizontal, 4)
+                        .frame(height: 34)
+                        .contextMenu {
+                            if f.isDir {
+                                Button("进入") { model.enterFolder(f) }
+                            }
+                            Button(f.isDir ? "提取整个文件夹" : "提取") { model.extractFile(f) }
+                            Button("改名") { model.renameRemoteFile(f) }
+                            Divider()
+                            Button(f.isDir ? "删除整个文件夹" : "删除", role: .destructive) { model.deleteRemoteFile(f) }
+                        }
+                        .padding(.horizontal, 2)
                     }
                 }
+                }
+                .frame(maxHeight: 170)
             }
             // 限制说明：未开启文件共享的 App 无法浏览（iOS 沙盒，无公开接口）
             Text("注意：只有开启了文件共享的 App 才能在这里浏览和提取。没开共享的 App，手机系统不让任何 App（包括本发送器）读它的数据，这是 iOS 的限制，不是发送器漏了它。想取没开共享的 App 的数据，只能走 Mac 上 Finder / iTunes 备份里找（备份的 Manifest.db），那是另一套办法，本 App 不做。")

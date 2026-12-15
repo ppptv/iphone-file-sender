@@ -302,7 +302,9 @@ int main(int argc, char **argv) {
     afc_client_free(afc);
     idevice_free(device);
 
-    if (failed) die("从手机读取时失败");
+    /* 设备掉线假 EOF：没读满不算完成，保留已下部分供续传 */
+    if (!failed && total > 0 && got < total) failed = 1;
+    if (failed) die("从手机读取时失败（未下完，再点一次提取从断点续传）");
     printf("DONE %lld\n", (long long)got);
     fflush(stdout);
     return 0;

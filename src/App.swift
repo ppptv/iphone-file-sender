@@ -1,4 +1,14 @@
-// iPhone文件发送器 v2.3.9 — SwiftUI, macOS 12+, Swift 5 mode
+// iPhone文件发送器 v2.3.10 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.10 右栏手机文件多选（用户要求“右边的文件浏览支持多选删除或者
+// 提取”）：每行左侧勾选框（点行也可切换，Shift 连选、Cmd 点选），选中
+// 行高亮；当前行下方常驻批量工具栏（已选 N 项/文件大小/含文件夹数、
+// 提取所选、删除所选、全选、取消选择），没选中时只留提示+全选、高度
+// 不变列表不跳。批量提取只问一次保存位置，逐项提取（文件 afcget、
+// 文件夹 afcgetdir 整树，续传/跳过规则同单项），单项失败不中断其余，
+// 结束在卡片内报成功/失败汇总；批量删除一次确认（写明项数、名字、
+// 文件夹连内容一起删），逐项删（文件夹 --recursive），删完清选择、
+// 刷新列表、卡片内报汇总。选择只属于当前目录：进/出文件夹、换
+// App/范围/客体即清空，刷新后按现存项修剪，绝不对过期项操作。
 // v2.3.9 队列修复（用户实测反馈）：已发送的文件留在队列时，再添加新文件
 // 点发送会把已发送的又发一遍。现每项带状态（待发送/发送中/已发送/失败
 // 可续传），发送只跑待发送+失败项，已发送永不重复发送；同路径同大小同
@@ -422,6 +432,7 @@ final class SenderModel: ObservableObject {
             browseAppID = filtered.first?.bundleID
             browsePathStack = []
             remoteFiles = []
+            clearBrowseSelection()
             browsedOnce = false
         }
         if filtered.isEmpty && !sharedApps.isEmpty {
@@ -460,6 +471,49 @@ final class SenderModel: ObservableObject {
     @Published var browsedOnce = false
     @Published var extractingFile: String? = nil
     @Published var deletingFile: String? = nil
+    // v2.3.10：右栏多选。选择只属于当前浏览目录（按名字记），进/出
+    // 文件夹、换 App/范围/客体时清空，刷新后按现存项修剪。
+    @Published var browseSelection: Set<String> = []
+    private var browseSelectionAnchor: String? = nil
+    @Published var batchBusy = false  // 批量提取/删除进行中
+    var selectedRemoteFiles: [RemoteFile] {
+        remoteFiles.filter { browseSelection.contains($0.name) }
+    }
+    /// 已选文件（不含文件夹）的已知总大小；文件夹大小不预先统计，不报假数。
+    var selectedFileBytes: Int64 {
+        selectedRemoteFiles.filter { !$0.isDir }.reduce(0) { $0 + $1.size }
+    }
+    var selectedFolderCount: Int { selectedRemoteFiles.filter { $0.isDir }.count }
+    var browseBusy: Bool {
+        browsing || extractingFile != nil || deletingFile != nil || managingFile != nil || batchBusy
+    }
+    func clearBrowseSelection() {
+        browseSelection = []
+        browseSelectionAnchor = nil
+    }
+    func pruneBrowseSelection() {
+        let names = Set(remoteFiles.map { $0.name })
+        browseSelection.formIntersection(names)
+        if let a = browseSelectionAnchor, !names.contains(a) { browseSelectionAnchor = nil }
+    }
+    func setBrowseSelected(_ file: RemoteFile, _ selected: Bool) {
+        if selected { browseSelection.insert(file.name) } else { browseSelection.remove(file.name) }
+        browseSelectionAnchor = file.name
+    }
+    /// 点行切换选择；extendRange（Shift 点击）从上次点选处连选到这一行。
+    func toggleBrowseSelection(_ file: RemoteFile, extendRange: Bool = false) {
+        if extendRange, let anchor = browseSelectionAnchor,
+           let a = remoteFiles.firstIndex(where: { $0.name == anchor }),
+           let b = remoteFiles.firstIndex(where: { $0.name == file.name }) {
+            for i in min(a, b)...max(a, b) { browseSelection.insert(remoteFiles[i].name) }
+            return
+        }
+        setBrowseSelected(file, !browseSelection.contains(file.name))
+    }
+    func selectAllRemoteFiles() {
+        browseSelection = Set(remoteFiles.map { $0.name })
+        browseSelectionAnchor = remoteFiles.first?.name
+    }
     // v2.3.4：卡片内直接显示的状态（日志默认隐藏，前置失败只写日志等于没说）
     @Published var browseStatus: String? = nil
     @Published var browseStatusIsError = false
@@ -516,12 +570,14 @@ final class SenderModel: ObservableObject {
     }
     /// 进入子文件夹；返回上级。
     func enterFolder(_ file: RemoteFile) {
-        guard file.isDir else { return }
+        guard file.isDir, !batchBusy else { return }
+        clearBrowseSelection() // v2.3.10：选择只属于当前目录
         browsePathStack.append(file.name)
         browseDirectory()
     }
     func goUpOneLevel() {
-        guard !browsePathStack.isEmpty else { return }
+        guard !browsePathStack.isEmpty, !batchBusy else { return }
+        clearBrowseSelection()
         browsePathStack.removeLast()
         browseDirectory()
     }
@@ -936,6 +992,7 @@ final class SenderModel: ObservableObject {
         }
         browsePathStack = []
         remoteFiles = []
+        clearBrowseSelection() // v2.3.10：换目标不带旧选择
         browsedOnce = false
         setBrowseStatus(nil)
         guard refresh, selectedDevice != nil else { return }
@@ -954,6 +1011,7 @@ final class SenderModel: ObservableObject {
     func browseScopeChanged() {
         browsePathStack = [] // v2.3.5：切范围回到根目录
         remoteFiles = []
+        clearBrowseSelection()
         browsedOnce = false
         setBrowseStatus(nil)
         switch browseScope {
@@ -1091,7 +1149,7 @@ final class SenderModel: ObservableObject {
     /// v2.3.4：前置步骤缺失时不再只写隐藏日志就返回，而是先自动跑缺失的
     /// 步骤（扫 App / 读 LC 客体），跑完再列目录；仍缺失才在卡片内红字说明。
     /// afterPrereq=true 表示已跑过一轮前置步骤，别再循环跑。
-    func browseDirectory(afterPrereq: Bool = false) {
+    func browseDirectory(afterPrereq: Bool = false, completion: ((Bool) -> Void)? = nil) {
         guard let udid = selectedUDID else {
             setBrowseStatus("请先在左侧选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
             return
@@ -1172,11 +1230,14 @@ final class SenderModel: ObservableObject {
                 self.browsedOnce = true
                 if code != 0 {
                     self.remoteFiles = []
+                    self.clearBrowseSelection()
                     let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
                     self.setBrowseStatus("浏览失败：\(msg)，请确认手机亮屏、已解锁，再点刷新重试", isError: true)
+                    completion?(false)
                     return
                 }
                 self.remoteFiles = files
+                self.pruneBrowseSelection() // v2.3.10：刷新后只留现存项的选择
                 if files.isEmpty {
                     self.setBrowseStatus(nil)
                     self.log("目录为空：\(label)", kind: .info)
@@ -1184,6 +1245,7 @@ final class SenderModel: ObservableObject {
                     self.setBrowseStatus(nil)
                     self.log("已列出 \(files.count) 项：\(label)", kind: .ok)
                 }
+                completion?(true)
             }
         }
     }
@@ -1199,7 +1261,7 @@ final class SenderModel: ObservableObject {
             extractFolder(file)
             return
         }
-        guard extractingFile == nil else { return }
+        guard extractingFile == nil, !batchBusy else { return }
         let panel = NSSavePanel()
         panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
         panel.nameFieldStringValue = file.name
@@ -1296,7 +1358,7 @@ final class SenderModel: ObservableObject {
             return
         }
         guard file.isDir else { return }
-        guard extractingFile == nil else { return }
+        guard extractingFile == nil, !batchBusy else { return }
         let remote = browseRemotePath(for: file)
         let targetArg = browseTargetArg()
         let netFlag = helperNetworkFlag
@@ -1457,7 +1519,7 @@ final class SenderModel: ObservableObject {
             setBrowseStatus("请先在左侧选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
             return
         }
-        guard managingFile == nil else { return }
+        guard managingFile == nil, !batchBusy else { return }
         guard let raw = promptName(title: "新建文件夹", message: "在“\(browseLabel())”里创建：", initial: "未命名文件夹", confirm: "创建") else { return }
         if let err = validRemoteName(raw) {
             setBrowseStatus("建不了：\(err)", isError: true)
@@ -1498,7 +1560,7 @@ final class SenderModel: ObservableObject {
             setBrowseStatus("请先在左侧选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
             return
         }
-        guard managingFile == nil else { return }
+        guard managingFile == nil, !batchBusy else { return }
         guard let raw = promptName(title: "改名", message: "把“\(file.name)”改成：", initial: file.name, confirm: "改名") else { return }
         if let err = validRemoteName(raw) {
             setBrowseStatus("改不了：\(err)", isError: true)
@@ -1541,7 +1603,7 @@ final class SenderModel: ObservableObject {
             setBrowseStatus("请先在左侧选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
             return
         }
-        guard deletingFile == nil, managingFile == nil else { return }
+        guard deletingFile == nil, managingFile == nil, !batchBusy else { return }
         let remote = browseRemotePath(for: file)
         let targetArg = browseTargetArg()
         let netFlag = helperNetworkFlag
@@ -1629,6 +1691,206 @@ final class SenderModel: ObservableObject {
                 } else {
                     let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
                     self.setBrowseStatus("删除失败：\(msg)，请确认手机亮屏、已解锁，再试一次", isError: true)
+                }
+            }
+        }
+    }
+
+    // MARK: 手机文件多选批量操作（v2.3.10：批量提取 / 批量删除）
+    /// 流式跑 helper 并报当前项内进度（0~1，解析 PROGRESS 行）；
+    /// 返回 (合并输出, 退出码, 是否见到 DONE 行)。
+    private func runHelperStreaming(_ helper: String, args: [String],
+                                    onFraction: ((Double) -> Void)? = nil) -> (String, Int32, Bool) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: helper)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        var output = ""
+        var sawDone = false
+        let handle = pipe.fileHandleForReading
+        handle.readabilityHandler = { h in
+            let data = h.availableData
+            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+            output += chunk
+            for line in chunk.split(separator: "\n") {
+                let parts = line.split(separator: " ")
+                if parts.count == 3 && parts[0] == "PROGRESS",
+                   let got = Int64(parts[1]), let tot = Int64(parts[2]), tot > 0 {
+                    onFraction?(min(max(Double(got) / Double(tot), 0), 1))
+                }
+                if line.hasPrefix("DONE") { sawDone = true }
+            }
+        }
+        do { try p.run() } catch {
+            handle.readabilityHandler = nil
+            return ("启动失败：\(error.localizedDescription)", -1, false)
+        }
+        p.waitUntilExit()
+        handle.readabilityHandler = nil
+        let rest = handle.readDataToEndOfFile()
+        if let tail = String(data: rest, encoding: .utf8), !tail.isEmpty {
+            output += tail
+            if tail.contains("\nDONE") || tail.hasPrefix("DONE") { sawDone = true }
+        }
+        return (output, p.terminationStatus, sawDone)
+    }
+
+    /// 批量提取所选：只问一次 Mac 保存位置，逐项提取到该文件夹下
+    /// （文件 afcget --resume，文件夹 afcgetdir 整树、原名保留），
+    /// 单项失败不中断其余，结束在卡片内报成功/失败汇总。
+    func extractSelectedRemoteFiles() {
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在左侧选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
+        guard !browseBusy else { return }
+        let items = selectedRemoteFiles
+        guard !items.isEmpty else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "提取到这里"
+        panel.title = "提取所选 \(items.count) 项到 Mac"
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        guard panel.runModal() == .OK, let destParent = panel.url else { return }
+        // 快照当前目录/目标：批量进行中左侧切换目标也不影响本轮操作对象
+        let dir = browseDir()
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        let destPath = destParent.path
+        batchBusy = true
+        progressVisible = true
+        progress = 0
+        log("批量提取 \(items.count) 项 → \(destPath)\(useNetwork ? "（Wi-Fi）" : "")…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var okCount = 0
+            var failures: [String] = []
+            for (i, item) in items.enumerated() {
+                DispatchQueue.main.async {
+                    self.browseStatus = "正在提取所选 \(i + 1)/\(items.count)：\(item.name)…"
+                    self.browseStatusIsError = false
+                    self.progress = Double(i) / Double(items.count)
+                }
+                let remote = self.joinRemote(dir, item.name)
+                let localPath = destParent.appendingPathComponent(item.name).path
+                var args = [udid]
+                if let f = netFlag { args.append(f) }
+                let helper: String
+                if item.isDir {
+                    helper = bundledHelper("afcgetdir")
+                    args += [targetArg, remote, localPath]
+                } else {
+                    helper = bundledHelper("afcget")
+                    args.append("--resume") // 续传/跳过规则同单项提取
+                    args += [targetArg, remote, localPath]
+                }
+                let (out, code, sawDone) = self.runHelperStreaming(helper, args: args) { frac in
+                    DispatchQueue.main.async {
+                        self.progress = (Double(i) + frac) / Double(items.count)
+                    }
+                }
+                var ok = code == 0 && sawDone
+                if ok && !item.isDir && item.size > 0 {
+                    let localSize = (try? FileManager.default.attributesOfItem(atPath: localPath)[.size] as? Int64) ?? -1
+                    if localSize != item.size { ok = false }
+                }
+                if ok {
+                    okCount += 1
+                } else {
+                    let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                    failures.append("\(item.name)（\(msg)）")
+                    DispatchQueue.main.async { self.log("批量提取失败：\(item.name)（\(msg)）", kind: .error) }
+                }
+            }
+            DispatchQueue.main.async {
+                self.batchBusy = false
+                self.progressVisible = false
+                self.progress = failures.isEmpty ? 1 : self.progress
+                if failures.isEmpty {
+                    self.setBrowseStatus("批量提取完成：成功 \(okCount) 项 → \(destPath)", isError: false)
+                    self.showToast("已提取所选 \(okCount) 项")
+                } else {
+                    self.setBrowseStatus("批量提取完成：成功 \(okCount) 项，失败 \(failures.count) 项：\(failures.joined(separator: "；"))。已下完的保留在 \(destPath)，再提取会跳过/续传", isError: true)
+                }
+            }
+        }
+    }
+
+    /// 批量删除所选：一次确认（项数+名字+文件夹连内容），逐项删除
+    /// （文件夹 afcrm --recursive），单项失败不中断其余；删完清选择、
+    /// 刷新列表，汇总显示在卡片内。
+    func deleteSelectedRemoteFiles() {
+        guard let udid = selectedUDID else {
+            setBrowseStatus("请先在左侧选择 iPhone（插线或同一 Wi-Fi，解锁并信任）", isError: true)
+            return
+        }
+        guard !browseBusy else { return }
+        let items = selectedRemoteFiles
+        guard !items.isEmpty else { return }
+        let dir = browseDir()
+        let targetArg = browseTargetArg()
+        let netFlag = helperNetworkFlag
+        let label = browseLabel()
+        let folderCount = items.filter { $0.isDir }.count
+        let fileBytes = items.filter { !$0.isDir }.reduce(Int64(0)) { $0 + $1.size }
+        let names = items.prefix(5).map { $0.name }.joined(separator: "、")
+            + (items.count > 5 ? " 等 \(items.count) 项" : "")
+        let alert = NSAlert()
+        alert.messageText = "确定删除所选 \(items.count) 项吗？"
+        var info = "将从手机的 \(label) 里永久删除：\(names)。"
+        if folderCount > 0 {
+            info += "其中 \(folderCount) 个文件夹会连同里面全部内容一起删除。"
+        }
+        if fileBytes > 0 {
+            info += "文件共约 \(formatBytes(fileBytes))（不含文件夹内）。"
+        }
+        info += "此操作无法恢复。"
+        alert.informativeText = info
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "删除所选")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        batchBusy = true
+        progressVisible = true
+        progress = 0
+        log("批量删除 \(items.count) 项：\(names)…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var okCount = 0
+            var failures: [String] = []
+            for (i, item) in items.enumerated() {
+                DispatchQueue.main.async {
+                    self.browseStatus = "正在删除所选 \(i + 1)/\(items.count)：\(item.name)…"
+                    self.browseStatusIsError = false
+                    self.progress = Double(i + 1) / Double(items.count)
+                }
+                var args = [udid]
+                if let f = netFlag { args.append(f) }
+                if item.isDir { args.append("--recursive") }
+                args += [targetArg, self.joinRemote(dir, item.name)]
+                let (out, code) = self.runHelper(bundledHelper("afcrm"), args: args)
+                if code == 0 {
+                    okCount += 1
+                } else {
+                    let msg = out.split(separator: "\n").last.map(String.init) ?? "退出码 \(code)"
+                    failures.append("\(item.name)（\(msg)）")
+                    DispatchQueue.main.async { self.log("批量删除失败：\(item.name)（\(msg)）", kind: .error) }
+                }
+            }
+            DispatchQueue.main.async {
+                self.batchBusy = false
+                self.progressVisible = false
+                self.clearBrowseSelection()
+                let summary = failures.isEmpty
+                    ? "批量删除完成：已删除 \(okCount) 项"
+                    : "批量删除完成：成功 \(okCount) 项，失败 \(failures.count) 项：\(failures.joined(separator: "；"))"
+                // 先刷新列表，汇总在刷新后显示，不被浏览状态盖掉
+                self.browseDirectory { refreshed in
+                    self.setBrowseStatus(refreshed ? summary : summary + "（列表刷新失败，点刷新重试）",
+                                         isError: !failures.isEmpty || !refreshed)
+                    if failures.isEmpty { self.showToast("已删除所选 \(okCount) 项") }
                 }
             }
         }
@@ -2663,7 +2925,7 @@ struct ContentView: View {
                     .controlSize(.small)
                     .frame(height: 28)
                     .fixedSize()
-                    .disabled(model.browsing || model.managingFile != nil || model.selectedDevice == nil)
+                    .disabled(model.browsing || model.managingFile != nil || model.batchBusy || model.selectedDevice == nil)
                 Button(model.browsing ? "浏览中…" : "刷新") {
                     model.browseDirectory()
                 }
@@ -2671,7 +2933,7 @@ struct ContentView: View {
                 .controlSize(.small)
                 .frame(height: 28)
                 .fixedSize()
-                .disabled(model.browsing || model.selectedDevice == nil)
+                .disabled(model.browsing || model.batchBusy || model.selectedDevice == nil)
             }
             .frame(height: 28)
             HStack(spacing: 8) {
@@ -2686,7 +2948,7 @@ struct ContentView: View {
                     .controlSize(.small)
                     .frame(height: 24)
                     .fixedSize()
-                    .disabled(model.browsing)
+                    .disabled(model.browsing || model.batchBusy)
                 }
                 Text("当前：\(model.browseLabel())" + (model.browsedOnce ? " · \(model.remoteFiles.count) 项" : ""))
                     .font(.system(size: 12))
@@ -2696,6 +2958,9 @@ struct ContentView: View {
                 Spacer()
             }
             .frame(height: 24)
+            if !model.remoteFiles.isEmpty {
+                batchToolbar
+            }
             if let s = model.browseStatus {
                 HStack(alignment: .top, spacing: 4) {
                     if model.browsing {
@@ -2752,8 +3017,84 @@ struct ContentView: View {
         .padding(16)
     }
 
-    private func remoteRow(_ f: RemoteFile) -> some View {
+    /// v2.3.10 批量工具栏：常驻一行（高 28），没选中时只留提示+全选，
+    /// 选中后出已选计数与提取/删除/全选/取消，列表位置不跳。
+    private var batchToolbar: some View {
         HStack(spacing: 8) {
+            if model.browseSelection.isEmpty {
+                Text("勾选可多选，批量提取 / 删除")
+                    .font(.system(size: 11))
+                    .foregroundColor(Theme.sub)
+                    .lineLimit(1)
+                Spacer()
+                Button("全选") { model.selectAllRemoteFiles() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .frame(height: 28)
+                    .fixedSize()
+                    .disabled(model.browseBusy)
+            } else {
+                Text(batchSelectionSummary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Theme.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer()
+                Button("提取所选") { model.extractSelectedRemoteFiles() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(Theme.accent)
+                    .frame(height: 28)
+                    .fixedSize()
+                    .disabled(model.browseBusy)
+                Button("删除所选") { model.deleteSelectedRemoteFiles() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(Theme.danger)
+                    .frame(height: 28)
+                    .fixedSize()
+                    .disabled(model.browseBusy)
+                Button("全选") { model.selectAllRemoteFiles() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .frame(height: 28)
+                    .fixedSize()
+                    .disabled(model.browseBusy || model.browseSelection.count == model.remoteFiles.count)
+                Button("取消选择") { model.clearBrowseSelection() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .frame(height: 28)
+                    .fixedSize()
+                    .disabled(model.batchBusy)
+            }
+        }
+        .frame(height: 28)
+    }
+
+    private var batchSelectionSummary: String {
+        var text = "已选 \(model.browseSelection.count) 项"
+        if model.selectedFileBytes > 0 {
+            text += " · 文件共 \(formatBytes(model.selectedFileBytes))"
+        }
+        if model.selectedFolderCount > 0 {
+            text += "（含 \(model.selectedFolderCount) 个文件夹）"
+        }
+        return text
+    }
+
+    private func remoteRow(_ f: RemoteFile) -> some View {
+        let selected = model.browseSelection.contains(f.name)
+        return HStack(spacing: 8) {
+            // v2.3.10 多选勾选框（固定宽列，与图标/大小/按钮列一起对齐）
+            Toggle("", isOn: Binding(
+                get: { model.browseSelection.contains(f.name) },
+                set: { model.setBrowseSelected(f, $0) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .frame(width: 18)
+            .disabled(model.batchBusy)
+            .help("勾选后可批量提取 / 删除（Shift 点击行可连选）")
             Image(systemName: f.isDir ? "folder.fill" : "doc.fill")
                 .foregroundColor(f.isDir ? Theme.accent : Theme.sub)
                 .font(.system(size: 15))
@@ -2769,20 +3110,36 @@ struct ContentView: View {
                 .foregroundColor(Theme.sub)
                 .frame(width: 64, alignment: .trailing)
             if f.isDir {
-                RowActionButton(title: "进入", disabled: model.browsing) { model.enterFolder(f) }
+                RowActionButton(title: "进入", disabled: model.browsing || model.batchBusy) { model.enterFolder(f) }
             } else {
                 Spacer().frame(width: 54, height: 26)
             }
-            RowActionButton(title: "提取", disabled: model.extractingFile != nil) { model.extractFile(f) }
-            RowActionButton(title: "改名", disabled: model.managingFile != nil) { model.renameRemoteFile(f) }
-            RowActionButton(title: "删除", danger: true, disabled: model.deletingFile != nil) { model.deleteRemoteFile(f) }
+            RowActionButton(title: "提取", disabled: model.extractingFile != nil || model.batchBusy) { model.extractFile(f) }
+            RowActionButton(title: "改名", disabled: model.managingFile != nil || model.batchBusy) { model.renameRemoteFile(f) }
+            RowActionButton(title: "删除", danger: true, disabled: model.deletingFile != nil || model.batchBusy) { model.deleteRemoteFile(f) }
         }
         .frame(height: 40)
+        .padding(.horizontal, 4)
+        .background(selected ? Theme.accent.opacity(0.12) : Color.clear)
+        .cornerRadius(6)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             if f.isDir { model.enterFolder(f) }
         }
+        .onTapGesture {
+            // 点行切换选择（按钮/勾选框是控件，不会触发到这里）；
+            // Shift 点击连选，Cmd 点击与普通点击一样切换。
+            // 双击文件夹时两次点选互相抵消、选择不变，照常进入。
+            if !model.batchBusy {
+                model.toggleBrowseSelection(f, extendRange: NSEvent.modifierFlags.contains(.shift))
+            }
+        }
         .contextMenu {
+            if selected && model.browseSelection.count > 1 {
+                Button("提取所选 \(model.browseSelection.count) 项") { model.extractSelectedRemoteFiles() }
+                Button("删除所选 \(model.browseSelection.count) 项", role: .destructive) { model.deleteSelectedRemoteFiles() }
+                Divider()
+            }
             if f.isDir {
                 Button("进入") { model.enterFolder(f) }
             }
@@ -2791,7 +3148,7 @@ struct ContentView: View {
             Divider()
             Button(f.isDir ? "删除整个文件夹" : "删除", role: .destructive) { model.deleteRemoteFile(f) }
         }
-        .help(f.isDir ? "双击进入这个文件夹" : f.name)
+        .help(f.isDir ? "双击进入这个文件夹；单击勾选多选" : f.name)
     }
 
     // MARK: 底栏 + 日志

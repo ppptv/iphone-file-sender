@@ -1,7 +1,7 @@
 #!/bin/zsh
-# 在 Mac 上构建 iPhone文件发送器 v2.3.6（无 Xcode，只有 Command Line Tools）
+# 在 Mac 上构建 iPhone文件发送器 v2.3.9（无 Xcode，只有 Command Line Tools）
 # 用法：在 Mac 上 cd 到本目录后 ./build.sh
-# v2.3.6：横屏对齐布局 + 文件夹发送（新增 afcputdir）+ 查看目录改 afcls 显示在卡片内；其余同 v2.3.5
+# v2.3.9：队列状态机（已发送不重复发送）+ 队列进拖放框 + 一键清理；helper 与 v2.3.8 相同（9 个）
 set -e
 export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
 cd "$(dirname "$0")"

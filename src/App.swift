@@ -1,4 +1,10 @@
-// iPhone文件发送器 v2.3.8 — SwiftUI, macOS 12+, Swift 5 mode
+// iPhone文件发送器 v2.3.9 — SwiftUI, macOS 12+, Swift 5 mode
+// v2.3.9 队列修复（用户实测反馈）：已发送的文件留在队列时，再添加新文件
+// 点发送会把已发送的又发一遍。现每项带状态（待发送/发送中/已发送/失败
+// 可续传），发送只跑待发送+失败项，已发送永不重复发送；同路径同大小同
+// 修改时间重加不重复入队，改过的文件重新变待发送。队列列表移进虚线拖
+// 放框内（框仍可拖放、列表框内滚动、高度有界），加一键清理（全部）与
+// 清除已发送。发送按钮只数未发送项，全发完显示“已全部发送”并禁用。
 // v2.3.8 两处位置调整（用户在 v2.3.7 深色截图上红框标注）：
 // ①连接方式自动/USB/Wi-Fi 分段从设备选择器行挪到「设备」标题行右侧；
 // ②位置由下拉改为横排分段，共享目录/App 共享目录/App 容器/LiveContainer
@@ -140,6 +146,21 @@ struct RemoteFile: Identifiable, Hashable {
     var id: String { name }
 }
 
+enum QueueState: Hashable {
+    case pending   // 待发送
+    case sending   // 发送中
+    case sent      // 已发送（不再重复发送）
+    case failed    // 失败/中断，可续传重试
+    var label: String {
+        switch self {
+        case .pending: return "待发送"
+        case .sending: return "发送中"
+        case .sent: return "已发送"
+        case .failed: return "可续传"
+        }
+    }
+}
+
 struct QueuedFile: Identifiable, Hashable {
     let id = UUID()
     let url: URL
@@ -148,27 +169,68 @@ struct QueuedFile: Identifiable, Hashable {
     var isDirectory = false
     var dirFileCount = 0
     var dirTotalSize: Int64 = 0
+    var modifiedAt: Date? = nil  // 文件 mtime；文件夹为内部最新文件 mtime
+    // v2.3.9：队列状态机。已发送项留在队列里只作记录，永不进发送集。
+    var state: QueueState = .pending
+    var sent: Bool { state == .sent }
+    var failed: Bool { state == .failed }
+    // 发送成功那一刻的指纹：同路径重加时比对，未改动不重复入队，
+    // 大小/mtime（文件夹另比文件数）变了才重新变待发送。
+    var sentSize: Int64? = nil
+    var sentModifiedAt: Date? = nil
+    var sentDirFileCount: Int? = nil
     var size: Int64 {
         if isDirectory { return dirTotalSize }
         return (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
     }
-    var sent = false
-    var failed = false // v2.3.5：发送中断/失败后留队列，界面标“可续传”
 
-    /// 统计文件夹内文件数与总字节（跳过 .DS_Store 与 *.afc-resume，与 afcputdir 一致）
-    static func folderStats(_ url: URL) -> (count: Int, bytes: Int64) {
+    /// 重新统计大小/mtime（文件夹整树统计，跳过 .DS_Store 与 *.afc-resume）
+    mutating func refreshStats() {
+        isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        if isDirectory {
+            let st = QueuedFile.folderStats(url)
+            dirFileCount = st.count
+            dirTotalSize = st.bytes
+            modifiedAt = st.latest
+        } else {
+            modifiedAt = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        }
+    }
+
+    /// 与发送成功时指纹比对：大小、mtime（文件夹另加文件数）全同 = 没改过
+    func matchesSentFingerprint() -> Bool {
+        var probe = self
+        probe.refreshStats()
+        if let ss = sentSize, probe.size != ss { return false }
+        if isDirectory, let sc = sentDirFileCount, probe.dirFileCount != sc { return false }
+        if let sm = sentModifiedAt, let pm = probe.modifiedAt, pm != sm { return false }
+        return true
+    }
+
+    mutating func markSent() {
+        refreshStats()
+        state = .sent
+        sentSize = size
+        sentModifiedAt = modifiedAt
+        sentDirFileCount = isDirectory ? dirFileCount : nil
+    }
+
+    /// 统计文件夹内文件数、总字节与最新 mtime（与 afcputdir 跳过规则一致）
+    static func folderStats(_ url: URL) -> (count: Int, bytes: Int64, latest: Date?) {
         var count = 0
         var bytes: Int64 = 0
-        guard let en = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return (0, 0) }
+        var latest: Date? = nil
+        guard let en = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]) else { return (0, 0, nil) }
         for case let f as URL in en {
             if f.lastPathComponent == ".DS_Store" || f.lastPathComponent.hasSuffix(".afc-resume") { continue }
-            let v = try? f.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            let v = try? f.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
             if v?.isRegularFile == true {
                 count += 1
                 bytes += Int64(v?.fileSize ?? 0)
+                if let m = v?.contentModificationDate, latest == nil || m > latest! { latest = m }
             }
         }
-        return (count, bytes)
+        return (count, bytes, latest)
     }
 }
 
@@ -379,6 +441,7 @@ final class SenderModel: ObservableObject {
     @Published var viewingDestDir = false
 
     @Published var files: [QueuedFile] = []
+    @Published var queueNote: String? = nil  // v2.3.9：重加已发送/已修改等提示，显示在拖放框内
     @Published var isDropTargeted = false
 
     @Published var sending = false
@@ -484,11 +547,15 @@ final class SenderModel: ObservableObject {
     var selectedApp: SharedAppInfo? { sharedApps.first { $0.bundleID == sharedAppID } }
     var lcHosts: [SharedAppInfo] { sharedApps.filter { $0.bundleID.hasPrefix("com.kdt.livecontainer") } }
     var selectedGuest: GuestContainer? { lcGuests.first { $0.uuid == lcGuestUUID } }
-    var canSend: Bool { selectedDevice != nil && !files.isEmpty && !sending }
+    // v2.3.9：发送集只含待发送+失败（可续传）项，已发送永不重复发送
+    var pendingFiles: [QueuedFile] { files.filter { $0.state == .pending || $0.state == .failed } }
+    var sentCount: Int { files.filter { $0.state == .sent }.count }
+    var canSend: Bool { selectedDevice != nil && !pendingFiles.isEmpty && !sending }
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.size } }
+    var pendingBytes: Int64 { pendingFiles.reduce(0) { $0 + $1.size } }
 
     init() {
-        log("iPhone文件发送器 v2.3.7 已启动", kind: .info)
+        log("iPhone文件发送器 v2.3.9 已启动", kind: .info)
         log("请连接 iPhone（USB 或同一 Wi-Fi）并解锁、信任此电脑", kind: .info)
     }
 
@@ -677,10 +744,15 @@ final class SenderModel: ObservableObject {
     }
 
     func computedLine() -> String {
-        if files.isEmpty {
-            return "目标：\(targetArg()) → \(destDir.isEmpty ? "/" : destDir)/〈文件名〉"
+        // v2.3.9：目标行只说待发送项，已发送的不再算进“等 N 项”
+        let pending = pendingFiles
+        if pending.isEmpty {
+            if files.isEmpty {
+                return "目标：\(targetArg()) → \(destDir.isEmpty ? "/" : destDir)/〈文件名〉"
+            }
+            return "目标：\(targetArg()) → \(destDir.isEmpty ? "/" : destDir)/（队列已全部发送，添加新文件再发）"
         }
-        return "目标：\(targetArg()) → \(remotePath(for: files[0]))" + (files[0].isDirectory ? "/（整文件夹）" : "") + (files.count > 1 ? "（等 \(files.count) 项）" : "")
+        return "目标：\(targetArg()) → \(remotePath(for: pending[0]))" + (pending[0].isDirectory ? "/（整文件夹）" : "") + (pending.count > 1 ? "（等 \(pending.count) 项）" : "")
     }
 
     func applyDefaultDestDir() {
@@ -1565,21 +1637,58 @@ final class SenderModel: ObservableObject {
     // MARK: 发送
     func addFiles(_ urls: [URL]) {
         var added = 0
+        var notes: [String] = []
         for url in urls {
-            guard !files.contains(where: { $0.url == url }) else { continue }
-            var q = QueuedFile(url: url)
-            // v2.3.6：文件夹发送——入队时认出文件夹并统计文件数/总大小
-            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
-            if isDir {
-                let st = QueuedFile.folderStats(url)
-                q.isDirectory = true
-                q.dirFileCount = st.count
-                q.dirTotalSize = st.bytes
+            let path = url.standardizedFileURL.path
+            if let i = files.firstIndex(where: { $0.url.standardizedFileURL.path == path }) {
+                // v2.3.9：已在队列。已发送且没改过 → 不重复入队、不重复发送；
+                // 已发送但改过（大小/mtime 变）→ 原地变回待发送；
+                // 待发送/失败/发送中 → 本来就在队列里，不重复加。
+                if files[i].state == .sent {
+                    if files[i].matchesSentFingerprint() {
+                        notes.append("已发送过，未重复加入：\(files[i].name)")
+                    } else {
+                        files[i].refreshStats()
+                        files[i].state = .pending
+                        files[i].sentSize = nil
+                        files[i].sentModifiedAt = nil
+                        files[i].sentDirFileCount = nil
+                        added += 1
+                        notes.append("文件已修改，重新待发送：\(files[i].name)")
+                    }
+                } else {
+                    notes.append("已在队列中：\(files[i].name)")
+                }
+                continue
             }
+            var q = QueuedFile(url: url)
+            q.refreshStats()  // 文件夹认出并统计文件数/总大小/最新 mtime
             files.append(q)
             added += 1
         }
-        if added > 0 { log("已加入 \(added) 项（共 \(files.count) 项，\(formatBytes(totalBytes))）") }
+        queueNote = notes.isEmpty ? nil : notes.joined(separator: "；")
+        for n in notes { log(n) }
+        if added > 0 {
+            log("已加入 \(added) 项（待发送 \(pendingFiles.count) 项 · \(formatBytes(pendingBytes))\(sentCount > 0 ? "，已发送 \(sentCount) 项不会重复发送" : "")）")
+        }
+    }
+
+    /// v2.3.9：一键清理整个队列（只清列表，不删 Mac/手机上的任何文件）
+    func clearQueue() {
+        guard !sending, !files.isEmpty else { return }
+        let n = files.count
+        files = []
+        queueNote = nil
+        log("已一键清理队列（\(n) 项）")
+    }
+
+    /// v2.3.9：只清掉已发送项，待发送/失败的保留
+    func clearSent() {
+        guard !sending, sentCount > 0 else { return }
+        let n = sentCount
+        files.removeAll { $0.state == .sent }
+        if files.isEmpty { queueNote = nil }
+        log("已清除已发送项（\(n) 项），待发送 \(pendingFiles.count) 项保留")
     }
 
     func pickFiles() {
@@ -1594,27 +1703,42 @@ final class SenderModel: ObservableObject {
 
     func send() {
         guard let udid = selectedUDID else { log("请先选择 iPhone", kind: .error); return }
-        guard !files.isEmpty else { log("请先选择要发送的文件", kind: .error); return }
         guard !sending else { return }
+        // v2.3.9：只发送待发送+失败项；已发送的留在队列里作记录，永不重发
+        let queue = pendingFiles
+        guard !queue.isEmpty else {
+            if files.isEmpty {
+                log("请先选择要发送的文件", kind: .error)
+            } else {
+                queueNote = "队列里都已发送，不会重复发送；添加新文件或一键清理后再发"
+                log("队列里 \(files.count) 项都已发送，不重复发送", kind: .ok)
+            }
+            return
+        }
+        let skippedSent = sentCount
         let targetArg = self.targetArg()
         let dest = self.destDir
-        let queue = files
         let netFlag = self.helperNetworkFlag  // 主线程先取（Wi-Fi 时为 --network/--network-only）
         let wifiSuffix = self.useNetwork ? "（Wi-Fi）" : ""
         sending = true
         progressVisible = true
         progress = 0
-        log("开始发送 \(queue.count) 项到 \(targetArg) → \(dest)\(wifiSuffix)…")
+        queueNote = nil
+        log("开始发送 \(queue.count) 项到 \(targetArg) → \(dest)\(wifiSuffix)\(skippedSent > 0 ? "（跳过已发送 \(skippedSent) 项，不重复发送）" : "")…")
         DispatchQueue.global(qos: .userInitiated).async {
             let afcput = bundledHelper("afcput")
             var okCount = 0
             var failCount = 0
             var sentBytes: Int64 = 0
-            let total = self.totalBytes
+            let total = queue.reduce(Int64(0)) { $0 + $1.size }  // 进度只算本轮发送集
             for (idx, file) in queue.enumerated() {
                 let remote = self.remotePath(for: file)
                 let kindText = file.isDirectory ? "文件夹，\(file.dirFileCount) 个文件，" : ""
-                DispatchQueue.main.async { self.currentSendName = file.name; self.log("正在发送 \(idx + 1)/\(queue.count)：\(file.name)（\(kindText)\(formatBytes(file.size))）→ \(remote)") }
+                DispatchQueue.main.async {
+                    if let i = self.files.firstIndex(where: { $0.id == file.id }) { self.files[i].state = .sending }
+                    self.currentSendName = file.name
+                    self.log("正在发送 \(idx + 1)/\(queue.count)：\(file.name)（\(kindText)\(formatBytes(file.size))）→ \(remote)")
+                }
                 // v2.3.6：文件夹走 afcputdir 整树发送，文件走 afcput；都带断点续传
                 let (done, sent) = file.isDirectory
                     ? self.runAfcputDir(udid: udid, target: targetArg,
@@ -1627,9 +1751,8 @@ final class SenderModel: ObservableObject {
                     okCount += 1
                     sentBytes += file.size
                     DispatchQueue.main.async {
-                        if let i = self.files.firstIndex(where: { $0.url == file.url }) {
-                            self.files[i].sent = true
-                            self.files[i].failed = false
+                        if let i = self.files.firstIndex(where: { $0.id == file.id }) {
+                            self.files[i].markSent()  // 记指纹，之后永不重复发送
                         }
                         self.log("已发送：\(file.name)", kind: .ok)
                     }
@@ -1638,8 +1761,8 @@ final class SenderModel: ObservableObject {
                     sentBytes += sent
                     // v2.3.5：中断的文件留在队列、标“可续传”，再点发送从断点续传
                     DispatchQueue.main.async {
-                        if let i = self.files.firstIndex(where: { $0.url == file.url }) {
-                            self.files[i].failed = true
+                        if let i = self.files.firstIndex(where: { $0.id == file.id }) {
+                            self.files[i].state = .failed
                         }
                         self.log("发送失败：\(file.name)，已传部分保留在手机上，再点“发送”从断点续传（已完整的文件会跳过），不用重新选", kind: .error)
                     }
@@ -1651,7 +1774,7 @@ final class SenderModel: ObservableObject {
                 self.currentSendName = ""
                 self.progress = failCount == 0 ? 1 : self.progress
                 if failCount == 0 {
-                    self.log("发送完成：\(okCount) 项", kind: .ok)
+                    self.log("发送完成：本轮 \(okCount) 项\(skippedSent > 0 ? "（已发送的 \(skippedSent) 项未重复发送）" : "")", kind: .ok)
                     self.showToast("发送完成 · \(okCount) 项")
                 } else {
                     self.log("发送结束：成功 \(okCount) 项，失败 \(failCount) 项", kind: .error)
@@ -1985,8 +2108,7 @@ struct ContentView: View {
                     deviceSection
                     Divider()
                     targetSection
-                    dropZone
-                    if !model.files.isEmpty { queueList }
+                    dropZone  // v2.3.9：队列列表就在拖放框内
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1995,16 +2117,38 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     if !model.files.isEmpty {
-                        Text("已选 \(model.files.count) 项 · \(formatBytes(model.totalBytes))")
+                        Text(model.sentCount > 0
+                             ? "待发送 \(model.pendingFiles.count) 项 · 已发送 \(model.sentCount) 项 · \(formatBytes(model.pendingBytes))"
+                             : "已选 \(model.files.count) 项 · \(formatBytes(model.totalBytes))")
                             .font(.system(size: 11))
                             .foregroundColor(Theme.sub)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     Spacer()
+                    if model.sentCount > 0 {
+                        Button("清除已发送") { model.clearSent() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .frame(height: 28)
+                            .fixedSize()
+                            .disabled(model.sending)
+                            .help("只清掉队列里已发送的项，待发送的保留")
+                    }
+                    if !model.files.isEmpty {
+                        Button("一键清理") { model.clearQueue() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .frame(height: 28)
+                            .fixedSize()
+                            .disabled(model.sending)
+                            .help("清空整个发送队列（只清列表，不删任何文件）")
+                    }
                     Button("选择文件 / 文件夹…") { model.pickFiles() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .frame(height: 28)
+                        .fixedSize()
                         .disabled(model.sending)
                 }
                 .frame(height: 28)
@@ -2029,7 +2173,10 @@ struct ContentView: View {
                         if model.sending {
                             ProgressView().scaleEffect(0.7).tint(.white)
                         }
-                        Text(model.sending ? "正在发送…" : (model.files.isEmpty ? "发送到手机" : "发送到手机（\(model.files.count) 项）"))
+                        Text(model.sending ? "正在发送…"
+                             : model.files.isEmpty ? "发送到手机"
+                             : model.pendingFiles.isEmpty ? "已全部发送"
+                             : "发送到手机（\(model.pendingFiles.count) 项）")
                             .font(.system(size: 15, weight: .semibold))
                     }
                     .frame(maxWidth: .infinity)
@@ -2042,8 +2189,11 @@ struct ContentView: View {
                 .disabled(!model.canSend)
                 .opacity(model.canSend ? 1 : 0.45)
                 .keyboardShortcut(.defaultAction)
-                .help(model.canSend ? "发送队列里的文件/文件夹到左侧选定的目标"
-                                    : (model.selectedDevice == nil ? "先连接 iPhone" : "先把文件或文件夹拖进来"))
+                .help(model.canSend ? "只发送待发送/失败项，已发送的不会重复发送"
+                                    : (model.selectedDevice == nil ? "先连接 iPhone"
+                                       : (!model.files.isEmpty && model.pendingFiles.isEmpty
+                                          ? "队列里都已发送，添加新文件或一键清理后再发"
+                                          : "先把文件或文件夹拖进来")))
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -2350,6 +2500,9 @@ struct ContentView: View {
         }
     }
 
+    // v2.3.9：队列直接显示在虚线拖放框内。空时是占位提示；有项时框顶
+    // 一行小提示 + 列表在框内滚动，框高有界（最多露 5 行），发送按钮
+    // 钉在左栏底部永不被顶出。框在有项时仍是拖放目标。
     private var dropZone: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 12)
@@ -2357,19 +2510,51 @@ struct ContentView: View {
                               style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
                 .background(RoundedRectangle(cornerRadius: 12)
                     .fill(model.isDropTargeted ? Theme.accent.opacity(0.06) : Theme.bg.opacity(0.55)))
-            VStack(spacing: 5) {
-                Image(systemName: "folder")
-                    .font(.system(size: 24))
-                    .foregroundColor(Theme.accent)
-                Text("把文件或文件夹拖到这里")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(Theme.text)
-                Text("或点击按钮选择，可多选，文件夹整包发送")
-                    .font(.system(size: 11))
-                    .foregroundColor(Theme.sub)
+            if model.files.isEmpty {
+                VStack(spacing: 5) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 24))
+                        .foregroundColor(Theme.accent)
+                    Text("把文件或文件夹拖到这里")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Theme.text)
+                    Text("或点击按钮选择，可多选，文件夹整包发送")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.sub)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.accent)
+                        Text("继续拖文件或文件夹到这里添加")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.sub)
+                        Spacer()
+                        Text("待发送 \(model.pendingFiles.count) · 已发送 \(model.sentCount)")
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.sub)
+                            .fixedSize()
+                    }
+                    .frame(height: 24)
+                    .padding(.horizontal, 10)
+                    Divider().padding(.horizontal, 10)
+                    queueList
+                    if let note = model.queueNote {
+                        Text(note)
+                            .font(.system(size: 11))
+                            .foregroundColor(Theme.accent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: 20)
+                            .padding(.horizontal, 10)
+                    }
+                }
             }
         }
-        .frame(height: model.files.isEmpty ? 118 : 92)
+        .frame(height: dropZoneHeight)
         .onDrop(of: [.fileURL], isTargeted: $model.isDropTargeted) { providers in
             var urls: [URL] = []
             let group = DispatchGroup()
@@ -2389,17 +2574,31 @@ struct ContentView: View {
         }
     }
 
+    private var dropZoneHeight: CGFloat {
+        if model.files.isEmpty { return 118 }
+        let rows = CGFloat(min(model.files.count, 5)) * 28
+        return 24 + 1 + rows + (model.queueNote == nil ? 0 : 20) + 8
+    }
+
     private var queueList: some View {
         ScrollView {
             VStack(spacing: 0) {
                 ForEach(model.files) { f in
                     HStack(spacing: 8) {
-                        Image(systemName: f.sent ? "checkmark.circle.fill" : (f.isDirectory ? "folder.fill" : "doc.fill"))
-                            .foregroundColor(f.sent ? Theme.success : Theme.accent)
-                            .frame(width: 18)
+                        if f.state == .sending {
+                            ProgressView().scaleEffect(0.55)
+                                .frame(width: 18, height: 18)
+                        } else {
+                            Image(systemName: f.state == .sent ? "checkmark.circle.fill"
+                                  : f.state == .failed ? "exclamationmark.circle.fill"
+                                  : (f.isDirectory ? "folder.fill" : "doc.fill"))
+                                .foregroundColor(f.state == .sent ? Theme.success
+                                                 : f.state == .failed ? Theme.danger : Theme.accent)
+                                .frame(width: 18)
+                        }
                         Text(f.name)
                             .font(.system(size: 12))
-                            .foregroundColor(Theme.text)
+                            .foregroundColor(f.state == .sent ? Theme.sub : Theme.text)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer()
@@ -2409,16 +2608,18 @@ struct ContentView: View {
                                 .foregroundColor(Theme.sub)
                                 .fixedSize()
                         }
-                        if f.failed && !f.sent {
-                            Text("可续传")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(Theme.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Theme.accent.opacity(0.12))
-                                .cornerRadius(20)
-                                .fixedSize()
-                        }
+                        Text(f.state.label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(f.state == .sent ? Theme.success
+                                             : f.state == .failed ? Theme.danger
+                                             : f.state == .sending ? Theme.accent : Theme.sub)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((f.state == .sent ? Theme.success
+                                         : f.state == .failed ? Theme.danger
+                                         : f.state == .sending ? Theme.accent : Theme.sub).opacity(0.12))
+                            .cornerRadius(20)
+                            .fixedSize()
                         Text(formatBytes(f.size))
                             .font(.system(size: 11))
                             .foregroundColor(Theme.sub)
@@ -2435,11 +2636,12 @@ struct ContentView: View {
                         .help("从队列移除")
                     }
                     .frame(height: 28)
-                    Divider()
+                    .padding(.horizontal, 10)
+                    Divider().padding(.horizontal, 10)
                 }
             }
         }
-        .frame(maxHeight: 112)
+        .frame(height: CGFloat(min(model.files.count, 5)) * 28 + 4)
     }
 
     // MARK: 右栏（手机文件管理器，整高独立滚动）
